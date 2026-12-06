@@ -1,8 +1,6 @@
 #!/system/bin/sh
 D=/data/adb/ultrapower
-# 1) hentikan pemantau latar DULU (urutan lama menghapus $D sebelum membaca file pid, jadi pemantau tidak pernah mati)
 for f in $D/*.pid; do [ -f "$f" ] && kill $(cat "$f") 2>/dev/null; done
-# 2) pulihkan perubahan yang hidup di luar folder modul
 [ -f $D/batsaver_on ] && settings put global low_power 0 >/dev/null 2>&1
 [ -s $D/angle_apps ] && sh ${0%/*}/system/bin/ultrapower angle_app clear >/dev/null 2>&1
 grep -q '^COL_' $D/config 2>/dev/null && { service call SurfaceFlinger 1015 i32 0 >/dev/null 2>&1; service call SurfaceFlinger 1022 f 1.0 >/dev/null 2>&1; }

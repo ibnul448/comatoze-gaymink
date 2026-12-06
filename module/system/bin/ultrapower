@@ -1,5 +1,4 @@
 #!/system/bin/sh
-# UltraPower core backend. Tambah fitur baru = tambah fungsi + case di bagian bawah.
 exec </dev/null
 SELF=/data/adb/modules/ultrapower/system/bin/ultrapower
 MODD=/data/adb/modules/ultrapower
@@ -27,7 +26,6 @@ cap(){ t=$1; shift; best=""; for f in $*; do
   if [ "$f" -le "$t" ]; then if [ -z "$best" ] || [ "$f" -gt "$best" ]; then best=$f; fi; fi; done; echo ${best:-$t}; }
 range(){ w $4 $2; w $3 $1; w $4 $2; }   # minfile maxfile min max
 
-# ---------- GPU detect ----------
 GPU=""
 for d in /sys/class/kgsl/kgsl-3d0/devfreq; do [ -d $d ] && GPU=$d; done
 if [ -z "$GPU" ]; then
@@ -36,16 +34,13 @@ if [ -z "$GPU" ]; then
   done
 fi
 
-# ---------- MODE ----------
-# Mode: perf (brutal) | plite (Performa Lite: lantai clock naik, atap ~82%, 90 Hz) | balance | eco
-# Clock tertinggi yang benar-benar ada: HP overclock menambah OPP di tabel (mis. 2810 MHz) sementara cpuinfo_max_freq tetap angka stok (2000 MHz).
-# Mengunci ke angka stok yang tidak ada di tabel membuat kernel jatuh ke OPP di bawahnya (1900 MHz), jadi mode Performa justru lebih lambat dari stok.
-# Hasil di-cache per policy sampai cpuinfo_max berubah atau reboot (c.* dibuang saat boot).
 cpu_top(){ # <dir policy>
   _f=$DIR/c.top.${1##*/}; _im=$(rd $1/cpuinfo_max_freq)
+  _ov=$(getcfg "CPU_MAX_${1##*/}"); [ -n "$_ov" ] || _ov=$(getcfg OVERRIDE_CPU_MAX)
   if [ -f $_f ]; then read -r _ci _ct < $_f; [ "$_ci" = "$_im" ] && { echo $_ct; return; }; fi
   _ct=$(awk -v m="${_im:-0}" '{for(i=1;i<=NF;i++)if($i+0>m)m=$i+0}END{printf "%d",m}' $1/scaling_available_frequencies 2>/dev/null)
   [ "${_ct:-0}" -gt 0 ] || _ct=$_im
+  [ -n "$_ov" ] && [ "$_ov" -gt "$_ct" ] 2>/dev/null && _ct=$_ov   # nilai OC lebih besar dari tabel -> pakai itu
   echo "$_im $_ct" > $_f 2>/dev/null; echo $_ct
 }
 cpu_mode(){
@@ -56,7 +51,7 @@ cpu_mode(){
     [ -z "$fr" ] && fr="$imin $imax"
     case $1 in
       perf) g=$(pick "$av" scarlet performance turbo schedutil walt); mx=$imax; mn=$imax;;
-      eco)  g=$(pick "$av" schedutil walt interactive powersave); mx=$(cap $((ist*60/100)) $fr); mn=$imin;;   # Eco tetap dihitung dari batas stok
+      eco)  g=$(pick "$av" schedutil sugov_ext walt interactive powersave); mx=$(cap $((ist*60/100)) $fr); mn=$imin;;   # Eco tetap dihitung dari batas stok
       plite) g=$(pick "$av" schedutil walt interactive ondemand); mx=$(cap $((imax*82/100)) $fr); mn=$(cap $((imax*30/100)) $fr);;   # Performa Lite: lantai clock naik (responsif), atap 82% (tidak brutal, lebih hemat)
       *)    g=$(pick "$av" schedutil walt interactive ondemand); mx=$imax; mn=$imin;;
     esac
@@ -65,8 +60,6 @@ cpu_mode(){
   done
 }
 GP=/proc/gpufreq
-# gpu_live: clock GPU NYATA (Hz). Urutan sumber: kgsl gpuclk > GED current_freqency (MediaTek) > gpufreqv2/gpufreq status > devfreq cur_freq.
-# Hasil: "<Hz>|<sumber>". devfreq cur_freq sering basi (previous_freq), jadi hanya jadi pilihan terakhir.
 gpu_live(){
   _n(){ case $1 in ''|*[!0-9]*) return 1;; esac; return 0; }
   _hz(){ _v=$1; if [ "$_v" -lt 10000000 ]; then _v=$((_v*1000)); fi; echo "$_v"; }   # kHz -> Hz
@@ -85,9 +78,24 @@ gpu_live(){
 }
 gp_freqs(){ [ -f $GP/gpufreq_opp_dump ] && grep -o 'freq = *[0-9]*' $GP/gpufreq_opp_dump | grep -o '[0-9]*$'; }
 gpu_fix(){ [ -f $GP/gpufreq_opp_freq ] && echo $1 > $GP/gpufreq_opp_freq; markcustom gpu_fix "gpu_fix $1"; }
+gpu_opp_idx(){
+  _gt=$(maxof $(rd $GPU/available_frequencies)); [ -n "$_gt" ] || return 1
+  for _gf in /proc/gpufreqv2/gpu_working_opp_table /proc/gpufreqv2/gpu_signed_opp_table; do
+    [ -r $_gf ] || continue
+    _gi=$(awk -v t="$_gt" '{ if (match($0,/\[ *[0-9]+\]/)) { i=substr($0,RSTART+1,RLENGTH-2)+0; if (match($0,/freq[a-z]*[ :=]+[0-9]+/)) { s=substr($0,RSTART,RLENGTH); gsub(/[^0-9]/,"",s); f=s+0; if (f<10000000) f=f*1000; if (f<=t+0 && (b==""||f>bf)) { b=i; bf=f } } } } END{ if (b!="") print b }' $_gf 2>/dev/null)
+    [ -n "$_gi" ] && { echo "$_gi"; return 0; }
+  done
+  return 1
+}
 gpu_mode(){
   V2=/proc/gpufreqv2/fix_target_opp_index
-  [ -f $V2 ] && { if [ "$1" = perf ]; then echo 0 > $V2; else echo -1 > $V2; fi; }
+  if [ -f $V2 ]; then
+    if [ "$1" = perf ]; then
+      _oc=$(getcfg GPU_OC); _og=$(cat $DIR/ingame 2>/dev/null); [ -n "$_og" ] && { _ov=$(getcfg "GPO_$_og"); case $_ov in on|off) _oc=$_ov;; esac; }
+      _oi=0; [ "$_oc" = on ] || { _oi=$(gpu_opp_idx); [ -n "$_oi" ] || _oi=-1; }   # tabel tak terbaca -> biarkan DVFS otomatis (aman) + range devfreq di bawah
+      echo $_oi > $V2
+    else echo -1 > $V2; fi
+  fi
   if [ -z "$GPU" ]; then
     [ -f $GP/gpufreq_opp_freq ] || return
     if [ "$1" = "perf" ]; then echo $(maxof $(gp_freqs)) > $GP/gpufreq_opp_freq; else echo 0 > $GP/gpufreq_opp_freq; fi
@@ -106,8 +114,6 @@ gpu_mode(){
   range $GPU/min_freq $GPU/max_freq $mn $mx
   ged_floor "$1"
 }
-# ged_floor: GPU Boost (Tinggi/Maks) juga menaikkan LANTAI clock GPU (Tinggi ~65%, Maks ~88% dari maksimum) agar tidak jatuh di tengah adegan.
-# Dilewati di mode Eco dan bila GPU Boost = Auto. Dipanggil tiap gpu_mode (supaya tidak tertimpa ganti mode) dan saat GPU Boost diubah.
 ged_floor(){
   [ -n "$GPU" ] || return 0; [ "$1" = eco ] && return 0; [ "$1" = perf ] && return 0
   case $(getcfg GED_LV) in tinggi) _pc=65;; maks) _pc=88;; *) return 0;; esac
@@ -115,20 +121,35 @@ ged_floor(){
   _tp=$(maxof $_fr); _fl=$(cap $((_tp*_pc/100)) $_fr); [ -n "$_fl" ] || return 0
   range $GPU/min_freq $GPU/max_freq $_fl $_tp
 }
-# ---------- HEMAT DAYA OTOMATIS SAAT MODE ECO ----------
-# Mode eco -> nyalakan Battery Saver bawaan Android; mode lain -> matikan, tapi HANYA kalau Comatoze sendiri yang menyalakannya
-# (penanda $BSF), supaya Battery Saver yang dinyalakan pengguna manual tidak ikut dimatikan. Matikan fitur ini dengan ECO_BATSAVER=off di config.
 BSF=$DIR/batsaver_on
+bs_get(){ sget_r global low_power; }   # baca LANGSUNG (tanpa cache 15 dtk yang membuat status basi)
+bs_set(){ # 1 = nyalakan penghemat daya, 0 = matikan; dicek ulang dan dicoba lewat jalur cadangan bila sistem tidak menurut
+  _bv=$1; rm -f $DIR/c.t.s.global.low_power
+  sput global low_power $_bv
+  [ "$_bv" = 0 ] && { sput global low_power_sticky 0; sput global low_power_sticky_auto_disable_enabled 0; }
+  [ "$(bs_get)" = "$_bv" ] && return 0
+  content insert --uri content://settings/global --bind name:s:low_power --bind value:s:$_bv >/dev/null 2>&1
+  sleep 0.3
+  [ "$(bs_get)" = "$_bv" ]
+}
 batsaver(){ # mode efektif: eco | perf | balance | custom
   if [ "$(getcfg ECO_BATSAVER)" = off ] || [ "$1" != eco ]; then
-    [ -f $BSF ] && { sput global low_power 0; rm -f $BSF; }
+    bs_set 0   # pindah dari Eco = selalu lepas penghemat daya, meski bukan modul yang menyalakannya
+    rm -f $BSF
     return 0
   fi
-  [ "$(sget global low_power)" = 1 ] || { sput global low_power 1; [ "$(sget global low_power)" = 1 ] && : > $BSF; }
+  bs_set 1 && : > $BSF
   return 0
 }
-# Toggle "Tweak Ekstra Performa" (perfx) & "Tweak Ekstra Eco" (ecox) mengikuti mode efektif, dan tidak pernah aktif bersamaan:
-# perf -> perfx on / ecox off ; eco -> ecox on / perfx off ; balance -> keduanya off. Matikan otomatisasi ini dengan AUTO_TWEAK=off di config.
+batlvl(){ # persen baterai RESMI Android (sama dengan bilah status & notifikasi); cadangan: sysfs
+  _bl=$(dumpsys battery 2>/dev/null | sed -n 's/^ *level: *\([0-9]*\).*/\1/p' | head -n 1)
+  case $_bl in ''|*[!0-9]*) _bl=; read -r _bl 2>/dev/null < $BAT/capacity;; esac
+  echo ${_bl:-0}
+}
+mode_report(){ # ringkasan hasil nyata setelah ganti mode (dibaca UI untuk toast)
+  _pp=$(ls -d $CPU/policy* 2>/dev/null | tail -n 1); _cg=$(rd $_pp/scaling_governor); _cx=$(rd $_pp/scaling_max_freq); _cn=$(rd $_pp/scaling_min_freq)
+  echo "OK|MODE|$1|$_cg|${_cn:-0}|${_cx:-0}|$(bs_get)|$(curmode)"
+}
 tweak_auto(){ # mode
   [ "$(getcfg AUTO_TWEAK)" = off ] && return 0
   case "$1" in
@@ -137,30 +158,25 @@ tweak_auto(){ # mode
     *)    setcfg F_perfx off; setcfg F_ecox off;;
   esac
 }
-# Mode EFEKTIF: saat profil game aktif (prof_on) mode yang terpasang = $DIR/emode (MODE di config tetap mode asli pengguna, dipulihkan saat keluar game).
 curmode(){ if [ -f $DIR/prof_on ]; then cat $DIR/emode 2>/dev/null; else getcfg MODE; fi; }
 set_mode(){
   rm -f $DIR/pguard $DIR/pcrit   # ganti mode = batas suhu sementara dilepas (penjaga memasangnya lagi bila Performa terlalu panas)
+  if [ "$2" != temp ] && [ -f $DIR/prof_on ]; then rm -f $DIR/prof_on; fi
   echo $1 > $DIR/emode
   cpu_mode $1; gpu_mode $1
   batsaver $1
   tweak_auto $1
-  # urutan: lepas tweak mode lama dulu, baru pasang yang baru (supaya nilai ASLI yang dicatat selalu benar saat pindah mode)
   [ "$1" = eco ] || eco_x_off
   [ "$1" = perf ] || perf_extra_off
   [ "$1" = perf ] && perf_extra
   [ "$1" = eco ] && [ "$(getcfg F_ecox)" != off ] && eco_x
   [ "$1" = eco ] || eco_ppm_off
-  [ "$1" = eco ] && { rm -f $DIR/eco_ppm; cpu_wd_sync; }   # watchdog atap clock Eco
+  [ "$1" = eco ] && rm -f $DIR/eco_ppm
+  cpu_wd_sync; [ "$1" = eco ] || true   # watchdog menegakkan SEMUA mode (game/ROM sering menimpa clock saat game dibuka)
   hz=$(mode_hz $1); [ -n "$hz" ] && refresh $hz q >/dev/null
   [ "$2" = temp ] || { setcfg MODE $1; : > $CUS; }
 }
 
-# ---------- TWEAK TAMBAHAN MODE PERFORMA ----------
-# Selain clock/governor: I/O scheduler paling ringan, CPU ramp-up lebih cepat (schedutil up_rate_limit),
-# swappiness rendah (kurangi jeda karena swap/zram), GPU polling lebih rapat (freq nyusul beban lebih cepat),
-# dan pastikan semua core tetap online (tidak di-offline kernel saat beban naik-turun).
-# Nilai asli dicatat di $PXV sekali per node, dipulihkan oleh perf_extra_off() saat keluar mode Performa.
 PXV=$DIR/pxvals
 pxw(){ # node value
   [ -e "$1" ] || return 0
@@ -177,12 +193,10 @@ perf_extra(){
     case "$q" in /sys/block/loop*|/sys/block/ram*|/sys/block/zram*|/sys/block/nbd*) continue;; esac
     av=$(rd $q); sc=$(pick "$av" none noop kyber mq-deadline deadline cfq)
     [ -n "$sc" ] && pxw $q "$sc"
-    # read-ahead lebih besar & nr_requests ditingkatkan untuk game asset streaming
     _qd="${q%/scheduler}"; pxw "$_qd/read_ahead_kb" 1024; pxw "$_qd/nr_requests" 256
     [ -e "$_qd/iostats" ] && pxw "$_qd/iostats" 0
     [ -e "$_qd/add_random" ] && pxw "$_qd/add_random" 0
   done
-  # Tulis ke SEMUA governor dir (scarlet, schedutil, walt, sugov_ext) - kernel custom sering pakai nama non-standar
   for _p in $CPU/policy*; do for _g in $_p/*/; do
     [ -e "${_g}up_rate_limit_us" ] && pxw "${_g}up_rate_limit_us" 0
     [ -e "${_g}down_rate_limit_us" ] && pxw "${_g}down_rate_limit_us" 80000
@@ -200,32 +214,31 @@ perf_extra(){
   pxw /proc/sys/kernel/sched_autogroup_enabled 0
   pxw /proc/sys/kernel/sched_child_runs_first 0
   pxw /proc/sys/kernel/sched_migration_cost_ns 5000000
-  # semua task dianggap butuh util tinggi — scheduler langsung ambil clock besar
-  pxw /proc/sys/kernel/sched_util_clamp_min 60
-  pxw /proc/sys/kernel/sched_util_clamp_min_rt_default 40
+  pxw /proc/sys/kernel/sched_util_clamp_min 40
+  pxw /proc/sys/kernel/sched_util_clamp_min_rt_default 30
   pxw /sys/module/workqueue/parameters/power_efficient N
   [ -n "$GPU" ] && [ -f $GPU/polling_interval ] && pxw $GPU/polling_interval 5
+  if [ -n "$GPU" ]; then
+    for _d in /sys/class/devfreq/*/device; do
+      pxw "$_d/dvfs_period" 50
+      pxw "$_d/js_scheduling_period" 50
+      pxw "$_d/autosuspend_delay_ms" 0
+      [ -e "$_d/power_policy" ] && pxw "$_d/power_policy" always_on
+      for _n in job_timeout_reset soft_job_timeout reset_timeout; do pxw "$_d/$_n" 100000; done
+    done
+  fi
   for c in /sys/devices/system/cpu/cpu[1-9]*/online; do
     [ "$(rd $c)" = "0" ] && pxw $c 1
   done
   [ "$(getcfg F_perfx)" != off ] && perf_x
   cpu_wd_sync
 }
-# Beberapa ROM MTK (thermal/PPM/battery management) menimpa balik scaling_min/max_freq ke nilai lebih rendah
-# beberapa saat setelah kita set, persis seperti kasus refresh rate. Watchdog ini menegaskan ulang
-# min=max=cpuinfo_max_freq (clock mentok) + governor turbo tiap 2 detik SELAMA mode masih Performa,
-# tidak peduli apa yang menimpanya -- korbanin baterai demi clock beneran mentok sesuai permintaan.
 CPUW=$DIR/cpuw
-# PENJAGA SUHU MODE PERFORMA: Performa mengunci semua cluster di clock puncak + GPU mentok; bila ditambah Thermal dimatikan (mis. saat game) suhu bisa
-# lari sampai HP membeku/crash sampai kamu turun ke mode lain. Selama Performa aktif, suhu SoC (zona termal terpanas) & baterai dipantau tiap 3 dtk tanpa fork.
-# Lewat batas (bawaan 90 C SoC atau 45 C baterai) -> sementara turun ke clock "Performa Lite" (mode tetap tercatat Performa), balik penuh saat suhu turun
-# (histeresis 10 C / 3 C). Kritis (97 C / 48 C) -> Thermal dinyalakan lagi. Batas bisa diubah: PG_Z / PG_B di config; matikan dengan PERF_GUARD=off.
 TZD=/sys/class/thermal
 pg_tick(){
   _zt=0; for _f in $TZD/thermal_zone*/temp; do _v=; read -r _v 2>/dev/null < $_f; case $_v in ''|*[!0-9]*) continue;; esac
     [ "$_v" -gt 1000 ] && _v=$((_v/1000)); [ "$_v" -gt 130 ] && continue; [ "$_v" -gt "$_zt" ] && _zt=$_v; done
   _bt=; read -r _bt 2>/dev/null < $BAT/temp; case $_bt in ''|*[!0-9]*) _bt=0;; esac; [ "$_bt" -gt 100 ] && _bt=$((_bt/10))
-  # catatan suhu untuk analisis crash ($DIR/perf.log, ~150 baris terakhir; tampil di "Cek pemantau game"): uptime, SoC, baterai, % baterai, status penjaga
   _u=; read -r _u _ 2>/dev/null < /proc/uptime; _cp=; read -r _cp 2>/dev/null < $BAT/capacity
   echo "up=${_u%.*}s soc=${_zt}C bat=${_bt}C cap=${_cp}% limit=$([ -f $DIR/pguard ] && echo ya || echo tidak)" >> $DIR/perf.log
   _pn=$((${_pn:-0}+1)); [ $((_pn % 100)) = 0 ] && { tail -n 150 $DIR/perf.log > $DIR/perf.log.t; mv -f $DIR/perf.log.t $DIR/perf.log; }
@@ -243,7 +256,6 @@ pg_tick(){
   fi
 }
 cpu_wd(){
-  # Tanpa fork di siklus normal (read bawaan shell): fork berkala dari pemantau ikut menyela core game dan terasa sebagai hentakan frame.
   echo $$ > $CPUW.pid; _tops=
   PG_Z=$(getcfg PG_Z); PG_Z=${PG_Z:-90}; PG_B=$(getcfg PG_B); PG_B=${PG_B:-45}
   while :; do
@@ -269,10 +281,9 @@ cpu_wd(){
         if [ "$a" != "$imax" ] || [ "$b" != "$imax" ]; then range $p/scaling_min_freq $p/scaling_max_freq $imax $imax; fi
         if [ -n "$want" ]; then read -r g 2>/dev/null < $p/scaling_governor; [ "$g" != "$want" ] && w $want $p/scaling_governor; fi
       done
-      sleep 3; _ecos=
+      _gn=$((${_gn:-0}+1)); [ $((_gn % 5)) = 0 ] && gpu_mode perf >/dev/null 2>&1   # GPU juga sering ditimpa saat game dibuka: tegakkan ~15 dtk sekali
+      sleep 3; _ecos=; _bals=
     elif [ "$CV" = eco ]; then
-      # Eco: HP sering melompat ke clock puncak (input boost / PPM / ROM menimpa scaling_max_freq). Atap clock dijaga ulang tiap 2 dtk
-      # + batas keras MediaTek PPM (hard_userlimit_max_cpu_freq) yang tidak bisa ditimpa boost.
       _tops=
       if [ -z "$_ecos" ]; then
         _ex=$(getcfg F_ecox); _first=1; _ci=0
@@ -297,12 +308,36 @@ cpu_wd(){
         a=; read -r a 2>/dev/null < $p/scaling_max_freq
         [ "${a:-0}" -gt "$mx" ] 2>/dev/null && range $p/scaling_min_freq $p/scaling_max_freq $imin $mx
       done
-      sleep 2
-    else _tops=; _ecos=; sleep 10
+      _gn=$((${_gn:-0}+1)); [ $((_gn % 7)) = 0 ] && gpu_mode eco >/dev/null 2>&1
+      _bals=; sleep 2
+    elif [ "$CV" = plite ] || [ "$CV" = balance ]; then
+      _tops=; _ecos=
+      if [ "$_bm" != "$CV" ] || [ -z "$_bals" ]; then
+        _bm=$CV; _bals=
+        for p in $CPU/policy*; do
+          [ -d "$p" ] || continue
+          _av=$(rd $p/scaling_available_governors); _fr=$(rd $p/scaling_available_frequencies)
+          imax=$(cpu_top $p); imin=$(rd $p/cpuinfo_min_freq); [ -n "$imax" ] || continue
+          [ -z "$_fr" ] && _fr="$imin $imax"
+          _g=$(pick "$_av" schedutil walt interactive ondemand)
+          if [ "$CV" = plite ]; then _mx=$(cap $((imax*82/100)) $_fr); _mn=$(cap $((imax*30/100)) $_fr); else _mx=$imax; _mn=$imin; fi
+          [ -n "$_mx" ] && [ -n "$_mn" ] && _bals="$_bals $p=$_mn=$_mx=$_g"
+        done
+        [ -z "$_bals" ] && _bals=" "
+      fi
+      for e in $_bals; do
+        p=${e%%=*}; r=${e#*=}; [ "$p" = "$e" ] && continue
+        _mn=${r%%=*}; r=${r#*=}; _mx=${r%%=*}; _g=${r#*=}
+        a=; b=; read -r a 2>/dev/null < $p/scaling_max_freq; read -r b 2>/dev/null < $p/scaling_min_freq
+        if [ "$a" != "$_mx" ] || [ "$b" != "$_mn" ]; then range $p/scaling_min_freq $p/scaling_max_freq $_mn $_mx; fi
+        if [ -n "$_g" ] && [ ! -f $DIR/tune_prev ]; then c=; read -r c 2>/dev/null < $p/scaling_governor; [ "$c" != "$_g" ] && w $_g $p/scaling_governor; fi
+      done
+      _gn=$((${_gn:-0}+1)); [ $((_gn % 4)) = 0 ] && gpu_mode $CV >/dev/null 2>&1
+      sleep 4
+    else _tops=; _ecos=; _bals=; sleep 10
     fi
   done
 }
-# Batas keras MediaTek PPM per cluster (urutan policy = nomor cluster). Nilai -1 = tanpa batas (dipulihkan di eco_ppm_off).
 eco_ppm(){ _f=/proc/ppm/policy/hard_userlimit_max_cpu_freq; [ -e $_f ] || return 0; _i=0
   for e in $1; do p=${e%%=*}; r=${e#*=}; mx=${r%%=*}; [ "$p" = "$e" ] && continue; echo "$_i $mx" > $_f 2>/dev/null; _i=$((_i+1)); done
   echo $_i > $DIR/eco_ppm; }
@@ -312,15 +347,6 @@ cpu_wd_sync(){
   [ -f $CPUW.pid ] && kill -0 $(cat $CPUW.pid) 2>/dev/null && return
   bg cpu_wd
 }
-# ---------- TWEAK EKSTRA PERFORMA (fitur "perfx", aktif otomatis di mode Performa) ----------
-# Selain clock yang dikunci: kurangi penundaan scheduler, bangun CPU lebih cepat, I/O lebih ringan. Semua node dicek dulu
-# (tidak ada = dilewati), nilai asli dicatat sekali di $PXV2 dan dipulihkan persis oleh perf_x_off saat keluar mode Performa / fitur dimatikan.
-#  - sched_energy_aware=0      : scheduler tidak lagi menimbang hemat energi saat memilih core (task langsung ke core besar)
-#  - top-app uclamp.min=max    : thread app di depan dianggap beban penuh -> ditaruh di core besar, tanpa jeda "ramp-up"
-#  - top-app latency_sensitive : prioritas CPU idle saat task bangun (kurangi jeda bangun)
-#  - read_ahead 512 / iostats 0 / add_random 0 / rq_affinity 2 : loading aset lebih lancar, overhead I/O lebih kecil
-#  - page-cluster 0            : swap-in zram per halaman (jeda lebih pendek saat memori ketat)
-#  - cpuidle: state selain WFI dimatikan (HANYA bila PERF_IDLE=on di config; bawaan mati karena membuat HP panas -> throttling -> frame jatuh)
 PXV2=$DIR/pxvals2
 px2(){ # node value
   [ -e "$1" ] || return 0
@@ -338,20 +364,14 @@ perf_x(){
     px2 $q/read_ahead_kb 1024; px2 $q/iostats 0; px2 $q/add_random 0; px2 $q/rq_affinity 2
   done
   px2 /proc/sys/vm/page-cluster 0
-  # --- tambahan "brutal" (panas & boros, tapi respons maksimal). Semua node dicek dulu, tidak ada = dilewati, dipulihkan oleh perf_x_off ---
-  #  - sched_boost=1 + schedtune top-app boost 100/prefer_idle 1 : task app depan langsung ke core besar / core idle (kernel dengan schedtune/WALT)
-  #  - sched_autogroup 0 : tidak ada pengelompokan task yang menunda thread UI
-  #  - kgsl (Adreno): clock, bus & GPU tidak pernah "tidur" (force_clk_on/bus_on/no_nap), bus_split 0 = bandwidth penuh. Matikan dengan PERF_GPUFORCE=off di config
   px3 /proc/sys/kernel/sched_boost 1
   px3 /proc/sys/kernel/sched_autogroup_enabled 0
-  # sched realtime & fairness — semua ada di /proc/sys/kernel (HP ini), ditulis bila bisa
   px4 /proc/sys/kernel/sched_rr_timeslice_ms 1
   px4 /proc/sys/kernel/sched_latency_ns 1000000
   px4 /proc/sys/kernel/sched_min_granularity_ns 50000
   px4 /proc/sys/kernel/sched_wakeup_granularity_ns 500000
   px4 /proc/sys/kernel/sched_nr_migrate 64
   px4 /proc/sys/kernel/sched_tunable_scaling 0
-  # --- schedtune (WALT/schedtune): top-app dipaksa boost maksimal & prefer idle, foreground ikut naik ---
   px3 /dev/stune/top-app/schedtune.boost 100
   px3 /dev/stune/top-app/schedtune.prefer_idle 1
   px3 /dev/stune/foreground/schedtune.boost 60
@@ -361,7 +381,6 @@ perf_x(){
   px3 /dev/stune/rt/schedtune.boost 20
   for _st in /dev/stune/*/schedtune.sched_boost_enabled /dev/stune/*/schedtune.sched_boost_no_override; do [ -e "$_st" ] && px3 "$_st" 1; done
   if [ "$(getcfg PERF_GPUFORCE)" != off ]; then
-    # Adreno (kgsl): clock/bus/GPU tidak boleh tidur + bandwidth penuh
     for k in force_clk_on force_bus_on force_no_nap force_rail_on force_irq_on; do px3 /sys/class/kgsl/kgsl-3d0/$k 1; done
     px3 /sys/class/kgsl/kgsl-3d0/bus_split 0
     px4 /sys/class/kgsl/kgsl-3d0/idle_timer 0
@@ -372,8 +391,6 @@ perf_x(){
     px4 /sys/class/kgsl/kgsl-3d0/min_pwrlevel 0
     px4 /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 0
   fi
-  #  - IRQ layar sentuh dipindah ke cluster terbesar (interrupt sentuhan diproses di core tercepat, bukan core kecil yang sibuk). Matikan dengan PERF_IRQ=off
-  #  - cpuset top-app & foreground boleh memakai SEMUA core (termasuk prime yang sering disisihkan ROM)
   if [ "$(getcfg PERF_IRQ)" != off ]; then
     lp=$(ls -d $CPU/policy* 2>/dev/null | tail -1); m=0
     for c in $(rd $lp/related_cpus); do m=$((m | (1 << c))); done
@@ -399,19 +416,12 @@ px5(){ # node nilai: seperti px2 untuk node bergaya "[aktif] lain"; dilewati bil
   grep -q "^$1|" $PXV2 2>/dev/null || echo "$1|$(brk_cur "$1")" >> $PXV2
   w "$2" "$1"
 }
-# MediaTek tambahan Performa (semua jalur node dicek & dipulihkan, tidak ada = dilewati):
-#  - devfreq DVFSRC governor=performance : DRAM/vcore tidak turun saat beban fluktuatif (frame time lebih stabil)
-#  - dvfsrc_force_vcore_dvfs_opp=0       : vcore dikunci OPP tertinggi (matikan dengan PERF_VCORE=off di config)
-#  - cpufreq_cci_mode=1 / syslimiter_force_disable=1 : interkoneksi cache cepat & pembatas sistem MediaTek mati
-#  - Mali power_policy=always_on         : GPU tidak pernah power-gate (tanpa jeda bangun saat frame berat)
-#  - compaction_proactiveness=0, vfs_cache_pressure=50, sched_migration_cost kecil : kurangi stutter dari kompaksi memori & migrasi task
 perf_x_mtk(){
   _dv=$(ls -d /sys/class/devfreq/*dvfsrc* 2>/dev/null | head -1)
   if [ -n "$_dv" ]; then case " $(rd $_dv/available_governors) " in *" performance "*) px3 $_dv/governor performance;; esac; fi
   [ "$(getcfg PERF_VCORE)" != off ] && px4 /sys/kernel/helio-dvfsrc/dvfsrc_force_vcore_dvfs_opp 0
   px4 /proc/cpufreq/cpufreq_cci_mode 1
   px4 /proc/perfmgr/syslimiter/syslimiter_force_disable 1
-  # ekstra MTK perf: matikan PPM throttling/scheduler limit jika ada
   px4 /proc/ppm/enabled 0
   px4 /proc/ppm/policy_status 0
   for _pp in /proc/ppm/policy/*; do [ -e "$_pp" ] && px4 "$_pp" 0; done
@@ -423,7 +433,6 @@ perf_x_mtk(){
   px4 /sys/module/ged/parameters/boost_gpu_enable 1
   px4 /sys/module/ged/parameters/enable_gpu_boost 1
   px4 /sys/kernel/ged/hal/gpu_boost_level 0
-  # matikan thermal throttle PPM jika ada
   for _t in /sys/devices/virtual/thermal/thermal_message/* /proc/driver/thermal/*limit*; do [ -e "$_t" ] && case "$_t" in *limit*) px4 "$_t" 0;; esac; done
   px5 /sys/class/misc/mali0/device/power_policy always_on
   px4 /proc/sys/vm/compaction_proactiveness 0
@@ -431,8 +440,6 @@ perf_x_mtk(){
   px4 /proc/sys/kernel/sched_migration_cost_ns 5000000
   perf_x_agg
 }
-# v2.37 "gacor": EAS dimatikan (tugas berat langsung ke core cepat), app depan dikunci uclamp.min 30% + latency_sensitive,
-# workqueue tidak hemat daya, I/O blok tanpa statistik/entropi + read-ahead besar + rq_affinity 2. Semua node dicek dulu & nilai asli dipulihkan.
 perf_x_agg(){
   px4 /proc/sys/kernel/sched_energy_aware 0
   px3 /sys/module/workqueue/parameters/power_efficient N
@@ -443,9 +450,6 @@ perf_x_agg(){
     px4 $_q/iostats 0; px4 $_q/add_random 0; px4 $_q/rq_affinity 2; px4 $_q/read_ahead_kb 1024
   done
 }
-# v2.51 "super brutal" tertanam di mode Performa (tidak ada tombol terpisah): masuk Performa = bersihkan RAM sekali, nyalakan
-# Touch Boost / Wi-Fi latensi rendah / kurangi debug / anti-kill latar / matikan FPSGO (yang belum aktif; dicatat di $PXF dan
-# dimatikan lagi saat keluar Performa), mode performa tetap sistem, dan prioritas game (nice -20, I/O realtime, anti-OOM).
 PXF=$DIR/pxfeat; PXG=$DIR/pxgame
 px_feat(){ [ "$(fstate $1)" = on ] && return 0; feat $1 on >/dev/null 2>&1; [ "$(fstate $1)" = on ] && echo $1 >> $PXF; return 0; }
 perf_x_boost(){
@@ -479,13 +483,6 @@ perf_x_off(){
   rm -f $PXV2
 }
 
-# ---------- TWEAK EKSTRA ECO (fitur "ecox", aktif otomatis di mode Eco) ----------
-# Eco bawaan hanya membatasi clock CPU/GPU 60% dan refresh rate terendah. Ini menambah penghematan panas yang tidak bikin UI patah-patah:
-#  - cluster CPU selain yang paling kecil (cluster besar = sumber panas utama) dibatasi 45% clock
-#  - cgroup background & system-background dibatasi uclamp.max 25% (app latar tidak boleh menarik clock naik)
-#  - schedutil: naik clock lebih lambat (up_rate_limit 2 ms), turun lebih cepat (down_rate_limit 4 ms)
-#  - scan Wi-Fi & BLE "selalu aktif" dimatikan (bangun radio berulang-ulang)
-# Node dicek dulu (tidak ada = dilewati); nilai asli dicatat sekali di $EXV dan dipulihkan persis oleh eco_x_off.
 EXV=$DIR/exvals
 ex1(){ # node nilai
   [ -e "$1" ] || return 0
@@ -505,7 +502,6 @@ eco_x(){
     fr=$(rd $p/scaling_available_frequencies); imax=$(rd $p/cpuinfo_max_freq); imin=$(rd $p/cpuinfo_min_freq)
     [ -n "$imax" ] || continue
     [ -z "$fr" ] && fr="$imin $imax"
-    # 45% dibulatkan KE ATAS ke OPP terdekat (jangan jatuh ke clock minimum bila tabel OPP renggang), tapi tidak melebihi batas Eco bawaan (60%)
     t=$((imax*45/100)); best=""
     for f in $fr; do [ "$f" -ge "$t" ] && { [ -z "$best" ] || [ "$f" -lt "$best" ]; } && best=$f; done
     [ -z "$best" ] && best=$imax
@@ -517,12 +513,6 @@ eco_x(){
   for u in $CPU/policy*/schedutil; do ex1 $u/up_rate_limit_us 2000; ex1 $u/down_rate_limit_us 4000; done
   exs global wifi_scan_always_enabled 0
   exs global ble_scan_always_enabled 0
-  # --- tambahan hemat/adem (semua node dicek dulu, tidak ada = dilewati; dipulihkan oleh eco_x_off) ---
-  #  - cpuset background & system-background dikunci ke cluster terkecil: task latar tidak lagi bangunin/panasin core besar. Matikan dengan ECO_BGCPU=off di config
-  #  - sched_energy_aware=1 : scheduler kembali menimbang energi saat memilih core (kebalikan perf_x)
-  #  - workqueue power_efficient : kerja kernel latar dijatuhkan ke core yang sedang aktif, bukan membangunkan core idle
-  #  - dirty_writeback 15 dtk : flush tulis disk lebih jarang -> radio storage tidak sering bangun
-  #  - Wi-Fi scan throttle, mobile data selalu-aktif mati, freezer app cache: kurangi bangun radio & CPU oleh app yang tidak dipakai
   if [ "$(getcfg ECO_BGCPU)" != off ]; then
     lp=$(ls -d $CPU/policy* 2>/dev/null | head -1)
     lit=$(rd $lp/related_cpus | tr ' ' ','); lit=${lit%,}
@@ -534,7 +524,6 @@ eco_x(){
   exs global wifi_scan_throttle_enabled 1
   exs global mobile_data_always_on 0
   exs global cached_apps_freezer enabled
-  # tambahan Eco agresif (adem + hemat): governor lambat, boost dimatikan, cache cepat dibersihkan, GPU powersave
   for _p in $CPU/policy*; do for _g in $_p/*/; do
     [ -e "${_g}up_rate_limit_us" ] && ex1 "${_g}up_rate_limit_us" 3000
     [ -e "${_g}down_rate_limit_us" ] && ex1 "${_g}down_rate_limit_us" 2000
@@ -547,7 +536,6 @@ eco_x(){
   ex1 /proc/sys/vm/vfs_cache_pressure 150
   ex1 /proc/sys/vm/extra_free_kbytes 16384
   ex1 /proc/sys/kernel/sched_boost 0
-  # GPU: tidak dicatat di EXV (gpu_mode menimpa saat ganti mode; bila dicatat, eco_x_off menimpa nilai mode baru)
   if [ -n "$GPU" ]; then
     _gavs=$(cat $GPU/available_governors 2>/dev/null); case " $_gavs " in *" powersave "*) w powersave $GPU/governor;; *" simple_ondemand "*) w simple_ondemand $GPU/governor;; esac
     _gfr=$(cat $GPU/available_frequencies 2>/dev/null); _gt=0; _gm=0; for _f in $_gfr; do [ "$_f" -gt "$_gt" ] && _gt=$_f; done
@@ -561,7 +549,6 @@ ex5(){ [ -e "$1" ] || return 0
   grep -q "^$1|" $EXV 2>/dev/null || echo "$1|$(brk_cur "$1")" >> $EXV
   w "$2" "$1"
 }
-# MediaTek tambahan Eco: DRAM/vcore boleh turun (DVFSRC powersave), CCI mode normal, GPU Mali boleh power-gate (coarse_demand).
 eco_x_mtk(){
   _dv=$(ls -d /sys/class/devfreq/*dvfsrc* 2>/dev/null | head -1)
   if [ -n "$_dv" ]; then case " $(rd $_dv/available_governors) " in *" powersave "*) ex1 $_dv/governor powersave;; esac; fi
@@ -590,11 +577,6 @@ perf_extra_off(){
 }
 
 
-# ---------- THERMAL ----------
-# Metode "brutal" (dari modul Disable Thermal Helio G85/G99/G100 & Dimensity 6080): hentikan SEMUA service thermal,
-# bekukan prosesnya, matikan thermal zone, lepas limit GPU/PPM/CPU, naikkan trip suhu, sembunyikan node sysfs thermal.
-# Perubahan runtime disimpan dulu di $TS.* sehingga "thermal on" bisa mengembalikannya.
-# Bagian boot-time (props ro.* + file overlay kosong) diatur oleh post-fs-data.sh dan baru berubah setelah REBOOT.
 TS=$DIR/ths
 EP=$DIR/early_props   # nilai asli properti boot-time (dicatat post-fs-data.sh sebelum ditimpa)
 THSVC="thermal_core thermal_manager vendor.thermal-hal-2-0.mtk mi_thermald vendor.thermal-engine vendor.thermal-manager
@@ -615,15 +597,8 @@ thr_list(){ # node bernama *throttling* (find /sys penuh itu lambat, jadi hasiln
 }
 thr_scan(){ thr_list >/dev/null; }
 thermal_svcs_r(){ find /*/etc/init -type f 2>/dev/null | xargs grep -Eh '^service.*thermal|^service +miui' 2>/dev/null | awk '{print $2}'; }
-# sw <nilai> <node>: tulis ke node, simpan nilai asli (sekali) untuk dipulihkan
 sw(){ [ -e "$2" ] || return 0; if ! grep -q "^$2|" $TS.vals 2>/dev/null; then _o=; IFS= read -r _o < "$2" 2>/dev/null; echo "$2|$_o" >> $TS.vals; fi; w "$1" "$2"; }
-# rp <prop> <nilai>: set properti (resetprop), simpan nilai asli (sekali)
 rp(){ grep -q "^$1|" $TS.props 2>/dev/null || echo "$1|$(getprop $1)" >> $TS.props; resetprop -n $1 "$2" 2>/dev/null || setprop $1 "$2" 2>/dev/null; }
-# PENTING: JANGAN bekukan (kill -STOP) proses HAL thermal (android.hardware.thermal@2.0-service.mtk dkk).
-# Proses yang "dibekukan" tetap terdaftar hidup di binder, jadi system_server (ThermalService/GameManager, dipanggil
-# banyak app & khususnya game saat start) ikut menggantung menunggu balasan yang tidak pernah datang -> WebUI & app
-# macet total, cuma lepas setelah reboot. `stop` (ctl.stop) sudah cukup: init TIDAK start ulang service setelah
-# stop eksplisit (beda dari service yang crash sendiri), dan binder death-notification berjalan normal.
 th_pids(){ pgrep thermal 2>/dev/null; pidof $THBIN 2>/dev/null | tr ' ' '\n'; }
 th_stop_all(){
   for a in $(thermal_svcs) $THSVC; do stop $a 2>/dev/null; done
@@ -631,16 +606,12 @@ th_stop_all(){
 th_off(){
   mkdir -p $DIR
   cmd thermalservice override-status 0 >/dev/null 2>&1 & _cp=$!   # Java/binder lambat: jalan paralel dengan langkah lain, ditunggu di akhir
-  # catat service yang sedang berjalan (sekali) agar bisa distart lagi
   [ -f $TS.svc ] || { : > $TS.svc; for a in $(thermal_svcs); do [ "$(getprop init.svc.$a)" = running ] && echo $a >> $TS.svc; done; }
-  # ulangi sampai tidak ada service thermal yang masih berjalan (maks 5x) — pengganti loop yang rusak di modul asli
   i=0; while [ $i -lt 15 ]; do
     th_stop_all
     left=0; for a in $(thermal_svcs); do [ "$(getprop init.svc.$a)" = running ] && left=1; done
     [ $left = 0 ] && break; i=$((i+1)); sleep 0.3 2>/dev/null || sleep 1
   done
-  # properti boot-time (thermal_props.list) juga diterapkan di runtime supaya on/off tanpa reboot konsisten dengan kondisi setelah boot.
-  # Nilai asli diambil dari $EP bila post-fs-data.sh sudah menimpanya, kalau tidak dari nilai saat ini.
   if [ -f $MODD/thermal_props.list ]; then
     while IFS= read -r kv; do
       case "$kv" in ''|\#*) continue;; esac
@@ -652,64 +623,51 @@ th_off(){
       resetprop -n "$pn" "${kv#*=}" 2>/dev/null
     done < $MODD/thermal_props.list
   fi
-  # status service dipalsukan jadi "stopped", properti init.svc_* dikosongkan
   PL=$(getprop)   # satu kali dump (dulu 3x). Loop ke-3 mengecualikan kunci init.svc* karena di versi lama sudah berubah jadi stopped/kosong oleh loop 1-2
   for a in $(echo "$PL" | grep thermal | cut -f1 -d] | cut -f2 -d[ | grep -F init.svc.); do rp $a stopped; done
   for a in $(echo "$PL" | grep 'init\.svc_' | cut -f1 -d] | cut -f2 -d[); do rp $a ""; done
   for a in $(echo "$PL" | grep 'thermal.*running' | cut -f1 -d] | cut -f2 -d[ | grep -v -F -e init.svc. -e init.svc_); do rp $a freezed; done
   for kv in dalvik.vm.dexopt.thermal-cutoff=0 sys.thermal.enable=false ro.thermal_warmreset=false debug.thermal.throttle.support=no; do rp ${kv%%=*} ${kv#*=}; done
-  # thermal zone
   for z in /sys/class/thermal/thermal_zone*; do sw disabled $z/mode; sw step_wise $z/policy; done
-  # limit GPU (MTK)
   if [ -f /proc/gpufreq/gpufreq_power_limited ]; then
     for s in ignore_batt_oc ignore_batt_percent ignore_low_batt ignore_thermal_protect ignore_pbm_limited; do echo "$s 1" > /proc/gpufreq/gpufreq_power_limited 2>/dev/null; done
     : > $TS.gpu
   fi
-  # limit CPU dari thermal_message (Xiaomi/Transsion): set ke frekuensi maksimum
   if [ -f /sys/devices/virtual/thermal/thermal_message/cpu_limits ]; then
     for c in 0 2 4 6 7; do mf=$(rd /sys/devices/system/cpu/cpu$c/cpufreq/cpuinfo_max_freq)
       [ -n "$mf" ] && [ "$mf" -gt 0 ] && echo "cpu$c $mf" > /sys/devices/virtual/thermal/thermal_message/cpu_limits 2>/dev/null; done
   fi
-  # PPM (Power Policy Manager): matikan policy yang membatasi
   if [ -f /proc/ppm/policy_status ]; then
     [ -f $TS.ppm ] || grep -E 'FORCE_LIMIT|PWR_THRO|THERMAL' /proc/ppm/policy_status | awk -F'[][]' '{print $2}' > $TS.ppm
     for i in $(cat $TS.ppm); do echo "$i 0" > /proc/ppm/policy_status 2>/dev/null; done
   fi
   sw 0 /sys/kernel/eara_thermal/enable   # EARA thermal MediaTek (ide dari MTKVEST); nilai asli dicatat sw dan dipulihkan th_on
-  # trip suhu legacy MTK -> 125C tanpa cooler (berlaku sampai reboot; satu-satunya bagian yang tidak bisa dipulihkan runtime)
   if [ -f /proc/driver/thermal/tzcpu ]; then
     for tz in tzcpu tzpmic tzbattery tzpa tzcharger tzwmt tzbts tzbtsnrpa tzbtspa; do
       [ -f /proc/driver/thermal/$tz ] && echo "1 125000 0 mtktscpu-sysrst 0 0 no-cooler 200" > /proc/driver/thermal/$tz 2>/dev/null
     done
   fi
-  # Qualcomm msm_thermal / kgsl
   sw 0 /sys/kernel/msm_thermal/enabled; sw 0 /sys/class/kgsl/kgsl-3d0/throttling
   sw N /sys/module/msm_thermal/parameters/enabled; sw 0 /sys/module/msm_thermal/core_control/enabled; sw 0 /sys/module/msm_thermal/vdd_restriction/enabled
-  # proteksi arus baterai MTK + parameter workqueue (sesuai modul asli)
   [ -f /proc/mtk_batoc_throttling/battery_oc_protect_stop ] && { echo "stop 1" > /proc/mtk_batoc_throttling/battery_oc_protect_stop 2>/dev/null; : > $TS.batoc; }
   sw N /sys/module/workqueue/parameters/power_efficient; sw N /sys/module/workqueue/parameters/disable_numa
-  # cooling device: matikan juga (alat pendingin software yang menurunkan clock/brightness)
   for _cd in /sys/class/thermal/cooling_device*/cur_state; do [ -w "$_cd" ] && sw 0 "$_cd"; done
-  # trip point dinaikkan ke ambang maksimum (agar thermal tidak memicu apapun; bisa dipulihkan)
   for _tp in /sys/class/thermal/thermal_zone*/trip_point_*_temp; do
     [ -w "$_tp" ] || continue
     sw 125000 "$_tp"
   done
   for _tz in /sys/class/thermal/thermal_zone*/mode; do [ -w "$_tz" ] && sw disabled "$_tz"; done
-  # semua node bernama *throttling* -> 0 (yang nilainya 1 baris dipulihkan oleh `thermal on`; sisanya baru normal setelah reboot)
   thr_list | while IFS= read -r f; do
     [ -w "$f" ] || continue
     _l2=; { IFS= read -r _l1; IFS= read -r _l2; } < "$f" 2>/dev/null
     if [ -z "$_l2" ]; then sw 0 "$f"; else echo 0 > "$f" 2>/dev/null; fi   # nilai 1 baris dicatat -> bisa dipulihkan tanpa reboot
   done
   wait $_cp 2>/dev/null
-  # terakhir: sembunyikan node thermal (izin asli disimpan)
   [ -f $TS.perm ] || find /sys/devices/virtual/thermal -type f -exec stat -c '%a %n' {} + 2>/dev/null > $TS.perm
   find /sys/devices/virtual/thermal -type f -exec chmod 000 {} + 2>/dev/null
 }
 th_on(){
   cmd thermalservice reset >/dev/null 2>&1 & _cp=$!   # paralel, ditunggu di akhir
-  # kill -CONT: jaga-jaga lepaskan proses yang mungkin masih beku dari versi lama (sebelum perbaikan ini)
   for pid in $(cat $TS.pids 2>/dev/null) $(pgrep thermal 2>/dev/null); do kill -CONT $pid 2>/dev/null; done
   if [ -f $TS.perm ]; then   # dikelompokkan per izin: beberapa chmod saja, bukan satu chmod per file (ratusan node thermal)
     for m in $(awk '{print $1}' $TS.perm | sort -u); do awk -v m=$m '$1==m{print $2}' $TS.perm | xargs chmod $m 2>/dev/null; done
@@ -733,27 +691,11 @@ thermal(){ # off|on [temp]  (temp = tanpa mengubah konfigurasi tersimpan)
   else
     th_on
     [ "$2" = temp ] || setcfg THERMAL on
-    # Semua yang diubah th_off dipulihkan di sini tanpa reboot, KECUALI trip suhu legacy MTK (/proc/driver/thermal/tz*),
-    # yang format aslinya tidak bisa dibaca balik -> hanya node itu yang baru normal setelah reboot.
     [ -f /proc/driver/thermal/tzcpu ] && echo "NOTE|trip suhu legacy MTK baru normal setelah reboot"
   fi
 }
 
-# ---------- BOOST TOUCH ----------
-# Dibuat toggle on/off runtime: nilai asli tiap properti/node/setelan dicatat sekali lalu dikembalikan saat dimatikan.
-# v2.23.2: default dibuat AMAN dan tidak menahan CPU/GPU terus-menerus (penyebab HP lain jadi berat/delay/panas):
-#  - DEFAULT: input boost kernel (hanya bila node-nya ada di kernel), ramp-up CPU lebih cepat (up_rate_limit 500us, hispeed_load 75,
-#    iowait boost), properti HWUI aman. Tidak ada lantai clock permanen. Dilewati di mode Eco (Eco memang menahan panas).
-#  - TOUCH_CPU=max   : level brutal (boost 800 ms, uclamp.min top-app 40%, hispeed_load 50, input_boost_freq = clock maks). Lebih panas.
-#  - TOUCH_CPU=off   : matikan sisi CPU, hanya properti HWUI + node vendor.
-#  - TOUCH_SF=on     : EKSPERIMEN, durasi phase offset SurfaceFlinger + lepas pin thread Mali (angka acuan modul MTK 60Hz; bisa menambah
-#                      latensi / patah-patah di HP lain & 120Hz, jadi tidak aktif bawaan).
-#  - TOUCH_NORESAMPLE=on : matikan resampling event sentuh (ro.input.noresample). Bisa bikin scroll kurang halus, jadi tidak bawaan.
-#  - TOUCH_EDGE=on   : matikan pembatas tepi layar Oppo/Realme (palm rejection) agar sentuhan di tepi tidak diabaikan
-#  - TOUCH_LP=on     : long-press 300 ms (bawaan Android 400). Hanya kenyamanan, bukan performa; bisa salah-deteksi saat scroll.
 TB=$DIR/touch
-# tb_wr: tulis node sysfs hanya bila ada & bisa ditulis. Dicatat: nilai ASLI + nilai hasil baca-balik setelah ditulis (format bisa beda, mis. 1 -> Y).
-# Saat dimatikan, node hanya dipulihkan bila nilainya MASIH sama dengan yang kita tulis (kalau mode Eco/Performa sudah mengubahnya lagi, tidak ditimpa).
 tb_wr(){ [ -w "$1" ] || return 0; if grep -q "^$1|" $TB.nodes 2>/dev/null; then echo "$2" > "$1" 2>/dev/null; return 0; fi; o=$(cat "$1" 2>/dev/null); echo "$2" > "$1" 2>/dev/null; echo "$1|$o|$(cat "$1" 2>/dev/null)" >> $TB.nodes; }
 tb_set(){ # namespace key nilai (setelan sistem; nilai asli dicatat sekali, __null__ = belum ada)
   grep -q "^$1|$2|" $TB.sets 2>/dev/null || { o=$(sget $1 $2); [ "$o" = null ] && o=__null__; echo "$1|$2|$o" >> $TB.sets; }
@@ -766,11 +708,15 @@ touch_on(){
   touch_off   # mulai dari kondisi bersih: nilai asli (termasuk sisa versi lama) dipulihkan dulu, lalu diterapkan ulang
   tb_rp debug.hwui.skip_empty_damage true
   tb_rp debug.hwui.use_hint_manager true
-  tb_rp windowsmgr.max_events_per_sec 240
+  tb_rp windowsmgr.max_events_per_sec 300
   tb_rp ro.min_pointer_dur 1
   tb_rp debug.performance.tuning 1
   tb_rp persist.sys.use_fifo_ui 1
-  # --- tambahan render/scroll (aman): cache scroll penuh, pipeline HWUI lebih responsif, flush lebih cepat ---
+  tb_rp debug.sf.enable_hwc_vds 1
+  tb_rp debug.sf.show_refresh_rate_overlay 0
+  tb_rp persist.sys.scrollingcache 3
+  tb_rp persist.sys.ui.hw 1
+  tb_rp debug.cpurend.vsync true
   tb_rp persist.sys.scrollingcache 3
   tb_rp debug.hwui.renderer true
   tb_rp persist.sys.ui.hw 1
@@ -781,10 +727,6 @@ touch_on(){
   tb_wr /sys/power/pnpmgr/touch_boost 1
   tb_wr /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive 1   # thread UI/touch app depan dijadwalkan berprioritas latensi (bangun di core cepat/idle)
   tb_wr /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive 1
-  # node touch vendor tambahan (ide dari modul RedXTouch; ditulis sendiri, hanya node yang benar-benar ada di HP):
-  #  - MediaTek perfmgr: tb_enable (touch boost kernel)
-  #  - Oppo/Realme/OnePlus (ColorOS): game_switch_enable (mode sentuh game di firmware touch panel)
-  #  - TOUCH_EDGE=on: matikan pembatas tepi layar (palm rejection) supaya sentuhan di tepi tidak diabaikan saat main game; bisa salah-sentuh
   tb_wrp /proc/perfmgr/tchbst/kernel/tb_enable 1
   tb_wrp /proc/touchpanel/game_switch_enable 1
   if [ "$(getcfg TOUCH_EDGE)" = on ]; then
@@ -799,7 +741,6 @@ touch_on(){
   fi
   [ "$(getcfg TOUCH_NORESAMPLE)" = on ] && tb_rp ro.input.noresample 1
   [ "$(getcfg TOUCH_LP)" = on ] && tb_set secure long_press_timeout 300
-  # sisi CPU: dilewati bila TOUCH_CPU=off atau mode Eco
   [ "$(getcfg TOUCH_CPU)" = off ] && return 0
   [ "$(curmode)" = eco ] && return 0
   ib=600; hl=60; fq=; um=
@@ -819,7 +760,6 @@ touch_on(){
     tb_wr /sys/module/cpu_boost/parameters/input_boost_freq "$fq"
     tb_wr /sys/devices/system/cpu/cpu_boost/input_boost_freq "$fq"
   fi
-  # ramp-up lebih cepat saat UI butuh (tidak ada lantai clock di level default); perf = clock sudah terkunci, jadi dilewati
   [ "$(curmode)" = perf ] && return 0
   [ -n "$um" ] && tb_wr /dev/cpuctl/top-app/cpu.uclamp.min $um
   for u in $CPU/policy*/schedutil $CPU/policy*/walt; do
@@ -852,9 +792,6 @@ touch_off(){
   fi
 }
 
-# ---------- SCROLL & RENDER BOOST (fitur "scrollboost") ----------
-# Properti HWUI/SurfaceFlinger yang membuat scroll & render lebih lancar (UI manager non-webui). Aman: hanya properti;
-# tidak menaikkan clock / governor, jadi tidak bikin panas. Semua nilai asli dicatat di $SC.props dan dipulihkan saat OFF.
 SC=$DIR/scrollboost
 sc_rp(){ grep -q "^$1|" $SC.props 2>/dev/null || echo "$1|$(getprop $1)" >> $SC.props; resetprop -n $1 "$2" 2>/dev/null || setprop $1 "$2" 2>/dev/null; }
 sc_wr(){ [ -e "$1" ] || return 0; grep -q "^$1|" $SC.nodes 2>/dev/null || echo "$1|$(cat "$1" 2>/dev/null)" >> $SC.nodes; echo "$2" > "$1" 2>/dev/null; }
@@ -871,7 +808,6 @@ scroll_on(){
   sc_rp debug.hwui.use_hint_manager true
   sc_rp persist.sys.pointer_speed 0
   sc_rp windowsmgr.max_events_per_sec 300
-  # node sysfs yang membuat render lebih responsif (bila ada)
   sc_wr /sys/class/kgsl/kgsl-3d0/throttling 0
   sc_wr /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive 1
   sc_wr /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive 1
@@ -884,9 +820,6 @@ scroll_off(){
   rm -rf $SC
 }
 
-# ---------- SETTINGS HELPER (fallback ke content provider bila `settings` gagal) ----------
-# ctl <ttl detik> <kunci> <perintah...> : khusus status (SC=1) hasil perintah lambat disimpan sebentar; di luar status selalu jalan langsung.
-# Kunci "t.*" dibuang tiap ada perintah selain status (supaya perubahan dari modul langsung terlihat); "l.*" dibuang saat boot.
 ctl(){ ttl=$1; cf=$DIR/c.$2; shift 2
   if [ -n "$SC" ]; then
     if [ -f "$cf" ] && [ $(( $(date +%s) - $(stat -c %Y "$cf" 2>/dev/null || echo 0) )) -lt "$ttl" ]; then cat "$cf"; return; fi
@@ -905,10 +838,6 @@ sget_r(){ # ns key
   echo "$v"
 }
 
-# ---------- PRIVATE DNS ----------
-# Preset hostname DoT (DNS-over-TLS) umum. "default" = ikut sistem (mode off/automatic bawaan ROM),
-# "auto" = mode opportunistic Android (otomatis pakai DoT kalau jaringan mendukung, fallback diam-diam kalau tidak),
-# "custom" = hostname bebas dari user.
 dns_host(){ case $1 in
   cloudflare) echo 1dot1dot1dot1.cloudflare-dns.com;;
   google) echo dns.google;;
@@ -929,13 +858,11 @@ dns_set(){ # key [hostname_custom]
   echo OK
 }
 
-# ---------- REFRESH RATE ----------
 rates(){ # daftar Hz layar: tetap selama perangkat hidup -> cukup sekali (dumpsys display lambat); dibuang saat boot
   if [ -s $DIR/c.rates ]; then cat $DIR/c.rates; return; fi
   d=$(dumpsys display 2>/dev/null)
   r=$(echo "$d" | grep -o 'fps=[0-9.]*' | cut -d= -f2 | awk '{print int($1+0.5)}' | sort -un | tr '\n' ' ' | sed 's/ $//')
   [ -n "$r" ] && echo "$r" > $DIR/c.rates
-  # daftar mode layar (lebar/tinggi/Hz) disimpan sekali dari dump yang sama: refresh_apply tidak perlu dumpsys lagi tiap pindah mode
   [ -s $DIR/c.modes ] || { echo "$d" | grep -o 'width=[0-9]*, height=[0-9]*, fps=[0-9.]*' | awk '!s[$0]++' > $DIR/c.modes.t; if [ -s $DIR/c.modes.t ]; then mv -f $DIR/c.modes.t $DIR/c.modes; else rm -f $DIR/c.modes.t; fi; }
   echo "$r"
 }
@@ -949,7 +876,6 @@ mode_hz(){ # Hz untuk tiap mode: perf=tertinggi, balance=90 (bila ada, jika tida
   esac
 }
 refresh_apply(){ # terapkan Hz ke sistem (dipakai refresh() & watchdog refresh_wd, tanpa validasi -- harus sudah dicek)
-  # tiga perintah Java/binder yang saling bebas dijalankan paralel (dulu berurutan ~2-3 detik); PID ditunggu satu per satu supaya tidak ikut menunggu daemon latar
   _hf=$(hz_lock_on)
   [ "$_hf" = on ] && sf_force $1   # kunci mode SurfaceFlinger dulu (urutan sama dengan Refresh Rate Tool); bawaan aktif
   sput system min_refresh_rate $1.0 & _p1=$!
@@ -976,10 +902,6 @@ refresh(){ # Hz [q = tanpa membaca balik nilai (lebih cepat)]
   refresh_sync
   if [ "$2" = q ]; then echo OK; else echo "OK|$(sget system peak_refresh_rate)"; fi
 }
-# Sejumlah ROM (XOS/Transsion dkk, lihat "Beralih Otomatis" di Pengaturan > Layar > Rasio penyegaran) punya logika
-# adaptif sendiri yang menimpa balik peak_refresh_rate beberapa detik setelah kita set: naik ke Hz yang diminta,
-# lalu turun lagi sendiri ke 90/60. Watchdog ini menegaskan ulang Hz pilihan tiap 3 detik selama meleset -- pola
-# yang sama dipakai mesin charging untuk melawan charger HAL yang menimpa nilainya tiap siklus.
 RHZW=$DIR/rhz
 refresh_wd(){
   echo $$ > $RHZW.pid
@@ -987,7 +909,6 @@ refresh_wd(){
   while :; do
     cfgv RHZ; t=$CV
     if [ -n "$t" ]; then
-      # `settings get` memulai proses Java (app_process) ~100+ ms CPU di core besar: dulu tiap 3 dtk = hentakan frame periodik. Kini tiap 9 dtk.
       if [ $((n % 3)) = 0 ]; then
         cur=$(sget system peak_refresh_rate 2>/dev/null); cur=${cur%%.*}
         if [ "$cur" != "$t" ]; then refresh_apply "$t"
@@ -1004,12 +925,6 @@ refresh_sync(){
   bg refresh_wd
 }
 
-# ---------- KUNCI Hz VIA SURFACEFLINGER (fitur hzforce) ----------
-# ROM seperti XOS bisa menahan Hz di 90 walau Settings sudah 120. Aplikasi "Refresh Rate Tool" mengatasinya dengan: (1) mengunci mode
-# layar langsung di SurfaceFlinger (`service call SurfaceFlinger 1035 i32 <id>`), lalu (2) menulis user_refresh_rate, peak_refresh_rate,
-# min_refresh_rate, dan miui_refresh_rate. <id> = posisi mode pertama ber-Hz itu di daftar mode layar (urutan Display.getSupportedModes(), Hz kembar dihitung), mulai dari 0.
-# Kunci SurfaceFlinger bertahan sampai dilepas (`1035 i32 -1`, id tidak valid) atau reboot. Sejak v2.35.7 kunci ini BAWAAN AKTIF di semua ROM
-# (BBK/Transsion/AOSP): Performa = Hz tertinggi, Balance = 90, Eco = 60, dan Hz profil game ikut terkunci. Mematikan: `feat hzforce off` (tanpa tombol di WebUI).
 hz_lock_on(){ [ "$(getcfg F_hzforce)" = off ] && echo off || echo on; }
 hz_keys(){ # ada/tidaknya kunci Settings user_refresh_rate (system) & miui_refresh_rate (secure): dicek sekali per boot (c.* dibuang saat boot)
   if [ ! -f $DIR/c.hzk ]; then
@@ -1037,15 +952,6 @@ sf_idx(){ _o=$(sf_order); _w=$(cat $DIR/c.sfw 2>/dev/null)   # mode pertama ber-
 sf_force(){ _i=$(sf_idx $1); [ -n "$_i" ] || return 1; service call SurfaceFlinger 1035 i32 $_i >/dev/null 2>&1; }
 sf_release(){ service call SurfaceFlinger 1035 i32 -1 >/dev/null 2>&1; }
 
-# ---------- BELAJAR KUNCI REFRESH RATE ROM (XOS / HiOS / ColorOS / OxygenOS / realme UI dll) ----------
-# ROM BBK (ColorOS, OxygenOS, realme UI) dan Transsion (XOS, HiOS) menyimpan pilihan "Rasio penyegaran" di kunci Settings miliknya
-# sendiri dan menimpa balik min/peak_refresh_rate bawaan Android. Nama kuncinya beda tiap ROM dan tidak terdokumentasi, jadi modul
-# mempelajarinya dari HP itu sendiri: ambil snapshot seluruh Settings tiap kali pilihan Hz di Pengaturan > Layar diganti, lalu bandingkan.
-#   1) Pengaturan > Layar > Rasio penyegaran: pilih opsi terendah (mis. 60Hz / Standar)   ->  ultrapower rlearn snap 60
-#   2) (opsional) pilih opsi tengah (mis. 90Hz)                                           ->  ultrapower rlearn snap 90
-#   3) pilih opsi tertinggi (mis. 120Hz / Tinggi)                                         ->  ultrapower rlearn snap 120
-#   4) ultrapower rlearn build  -> kunci yang berubah disimpan; sesudahnya `refresh 120` dan mode Performa ikut menulisnya.
-# Jangan mengubah pengaturan lain di antara snapshot supaya hasil diff bersih.
 RLD=$DIR/rl          # snapshot per Hz: <Hz>.snap (baris: namespace|kunci=nilai)
 RK=$DIR/romkeys      # hasil: Hz|namespace|kunci|nilai   (nilai __null__ = kunci tidak ada pada snapshot itu)
 RLKEY='refresh|fps|hz|frame|smooth|screen|display|panel|dfps|vrr|oplus|oppo|tran|xos|hios|adapt|dynamic|fluen|rate'
@@ -1076,7 +982,6 @@ rl_build(){
            for(h=1;h<=nh;h++){ x="__null__"; if((hzl[h] ":" k) in val) x=val[hzl[h] ":" k]; if(h==1) first=x; else if(x!=first) d=1 }
            if(d) for(h=1;h<=nh;h++){ x="__null__"; if((hzl[h] ":" k) in val) x=val[hzl[h] ":" k]; print hzl[h] "|" k "|" x } } }' | sort > $RLD/all.t
   mv -f $RLD/all.t $RLD/all
-  # min/peak_refresh_rate diatur modul sendiri per mode (refresh_apply): jangan ikut dipelajari, kalau tidak nilai snapshot menimpa batas Hz mode
   grep -iE "^[0-9]+[|][a-z]+[|][^|]*($RLKEY)[^|]*[|]" $RLD/all | grep -viE '^[0-9]+[|]system[|](min|peak)_refresh_rate[|]' > $RK.t
   nk=$(cut -d'|' -f2,3 $RK.t | sort -u | wc -l)
   na=$(cut -d'|' -f2,3 $RLD/all | sort -u | wc -l)
@@ -1144,10 +1049,6 @@ rlearn(){
   esac
 }
 
-# ---------- MATIKAN FPSGO (fitur "fpsgooff": ON = FPSGO dimatikan, supaya FPS tidak diturunkan scheduler frame kernel) ----------
-# Saklar utama: /sys/kernel/fpsgo/common/fpsgo_enable (1 = FPSGO jalan/bawaan, 0 = mati). Bila jalur standar tidak ada, dicari node
-# bernama fpsgo_enable di lokasi FPSGO yang dikenal. "Didukung" = node ada dan terbaca; boleh-tidaknya ditulis dicoba saat dipakai
-# (chmod dulu), karena -w sering salah menolak node sysfs yang sebenarnya bisa ditulis oleh root.
 FPSGO_N=/sys/kernel/fpsgo/common/fpsgo_enable
 if [ ! -e "$FPSGO_N" ]; then
   FPSGO_N=
@@ -1159,11 +1060,8 @@ if [ ! -e "$FPSGO_N" ]; then
 fi
 fpsgo_supported(){ # node ada ATAU mode pengganti (GED/PerfMgr/syslimiter) tersedia -> dianggap didukung
   [ -n "$FPSGO_N" ] && [ -e "$FPSGO_N" ] && { echo yes; return; }
-  # kernel custom tanpa fpsgo_enable: cek node pengganti yang dipakai mode alt
   for _n in /sys/kernel/ged/hal/current_freqency /sys/kernel/gpu/gpu_clock /proc/perfmgr/syslimiter/syslimiter_force_disable /proc/cpufreq/cpufreq_cci_mode; do [ -e "$_n" ] && { echo yes; return; }; done
   echo no; }
-# Kernel custom sering membuang FPSGO (tanpa fpsgo_enable). Saat itu "Matikan FPSGO" tidak diam: ia memakai MODE PENGGANTI yang
-# bekerja lewat knob lain (GED/PerfMgr MediaTek, boost foreground, SurfaceFlinger) di fp_alt, dipasang saat game aktif & dipulihkan fp_off.
 fpsgo_alt(){ [ -f $DIR/fpsgo_ro ] && return 0; [ "$(fpsgo_supported)" = yes ] && return 1; return 0; }   # fpsgo_ro: node ada tapi kernel menolak/menimpa tulisan
 fpsgo_set(){ # <on|off>: on = matikan FPSGO (tulis 0), off = nyalakan lagi (tulis 1). Tulis, baca balik, ulangi bila dikembalikan.
   v=1; [ "$1" = on ] && v=0; i=0; FPSGO_ERR=
@@ -1176,7 +1074,6 @@ fpsgo_set(){ # <on|off>: on = matikan FPSGO (tulis 0), off = nyalakan lagi (tuli
   done
   return 1
 }
-# Pelengkap saklar utama (hanya 3 node yang dikenal aman): fbt/switch_idleprefer, minitop/enable -> 0; nilai asli dicatat di $FPX dan dipulihkan saat dimatikan.
 FPX=$DIR/fpsgo.orig
 fpsgo_extra_nodes(){ for _b in /sys/kernel/fpsgo /sys/kernel/fpsgo_v2 /sys/kernel/mtk_fpsgo /sys/module/fpsgo/parameters /sys/module/mtk_fpsgo/parameters; do
     [ -d $_b ] || continue; find $_b -maxdepth 3 -type f \( -name switch_idleprefer -o -path '*minitop/enable' \) 2>/dev/null; done; }
@@ -1186,8 +1083,6 @@ fpsgo_x(){ # on|off
   elif [ -f $FPX ]; then
     while IFS='|' read -r _n _v; do [ -n "$_n" ] && [ -n "$_v" ] && [ -e "$_n" ] && { chmod 644 $_n 2>/dev/null; echo "$_v" > $_n 2>/dev/null; }; done < $FPX
     rm -f $FPX; fi; }
-# Segel: node yang sudah 0 ditimpa file bayangan (bind mount, di namespace mount utama), jadi HAL/ROM yang menulis ulang FPSGO jatuh ke file bayangan
-# dan node asli tetap 0. Dilepas (umount) sebelum nilai asli dipulihkan. Mati otomatis saat reboot. Matikan dengan FPSGO_SEAL=off di config.
 fpsgo_seal(){ # on|off
   SD=$DIR/seal; _ns=; command -v nsenter >/dev/null 2>&1 && _ns="nsenter --mount=/proc/1/ns/mnt --"
   if [ "$1" = on ]; then [ "$(getcfg FPSGO_SEAL)" = off ] && return 0; mkdir -p $SD
@@ -1204,10 +1099,6 @@ fpsgo_keep(){ # dipanggil pemantau game: bila fitur ON tetapi kernel/ROM menyala
   [ "$_fv" = 0 ] || { echo 0 > "$FPSGO_N" 2>/dev/null; }
 }
 
-# ---------- FREKUENSI DRAM (MediaTek: devfreq DVFSRC, mis. mtk-dvfsrc-devfreq) ----------
-# "Kunci" = lantai: min_freq dinaikkan ke frekuensi pilihan, max_freq tetap bawaan. DVFSRC memilih OPP DDR tertinggi dari semua permintaan
-# (display, modem, game boost, dll), jadi membatasi max tidak menjamin DRAM turun; lantai (min) yang pasti bekerja.
-# Nilai asli (min|max) dicatat sekali di $DIR/dram dan dipulihkan persis lewat "auto". Config DRAM_LOCK diterapkan lagi saat boot.
 DRAM_D=""; for _d in /sys/class/devfreq/*dvfsrc*; do [ -r "$_d/available_frequencies" ] && [ -e "$_d/min_freq" ] && { DRAM_D=$_d; break; }; done
 DRAMF=$DIR/dram
 dram_list(){ tr ' ' '\n' < $DRAM_D/available_frequencies 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tr '\n' ' ' | sed 's/ $//'; }
@@ -1235,12 +1126,6 @@ dram_lock(){ # <Hz> : lantai DRAM
 }
 dram_set(){ case $1 in auto) dram_unlock;; ''|*[!0-9]*) echo "ERR|nilai tidak valid";; *) dram_lock $1;; esac; }
 
-# ---------- DARI MTKVEST & GTURBO (hanya ide; kode ditulis sendiri, semua bisa dipulihkan) ----------
-# 1) gamefps  : Android 15 membatasi game ke 60 FPS secara bawaan; properti debug.graphics.game_default_frame_rate.disabled mematikan batas itu.
-# 2) GED GPU  : tuning DVFS GPU MediaTek lewat /sys/kernel/ged/hal (nilai level dari profil perf/game MTKVEST); nilai asli dicatat sekali.
-# 3) katalog game: daftar nama paket game populer (fakta publik) untuk mendeteksi game yang terpasang.
-# Tidak dibawa dari MTKVEST: mematikan cpuidle/LPM/DCM/PBM/suspend (boros baterai & panas, tanpa jalur pulih), wifi.cfg firmware, APK; dari GTurbo: fas-rs
-# (binary native), serta polling dumpsys window (penyebab touch lag).
 GFP=$DIR/gfps; GFPP=debug.graphics.game_default_frame_rate.disabled
 gfps_on(){
   sdk=$(getprop ro.build.version.sdk); [ "${sdk:-0}" -ge 35 ] 2>/dev/null || { echo "ERR|Butuh Android 15 atau lebih baru"; return; }
@@ -1317,24 +1202,20 @@ com.ea.gp.fifamobile
 com.ea.gp.apexlegendsmobilefps
 com.firsttouchgames.dls7
 EOF
-  # + daftar game bawaan ($MODD/gamelist.txt); baris tak valid dibuang
   [ -f $MODD/gamelist.txt ] && grep -E '^[A-Za-z0-9_.]+$' $MODD/gamelist.txt
   return 0
 }
 
-# ---------- I/O SCHEDULER, RENDERER GRAFIS, GMS LIMITER, AGGRESSIVE DOZE (menu Tweaks UI baru) ----------
 ios_nodes(){ for q in /sys/block/sd[a-z]/queue/scheduler /sys/block/sd[a-z][a-z]/queue/scheduler /sys/block/mmcblk[0-9]/queue/scheduler; do [ -e "$q" ] && echo $q; done; }
 ios_list(){ q=$(ios_nodes | head -1); [ -n "$q" ] && cat $q 2>/dev/null | tr -d '[]'; }
 ios_cur(){ q=$(ios_nodes | head -1); [ -n "$q" ] && brk_cur $q; }
 ios_set(){ # <nama>: terapkan ke semua disk fisik (sd*/mmcblk*), simpan di config untuk dipasang lagi saat boot
   case " $(ios_list) " in *" $1 "*) ;; *) echo "ERR|scheduler $1 tidak tersedia"; return 1;; esac
   for q in $(ios_nodes); do w $1 $q; done
-  # perf_extra mencatat scheduler asli untuk dipulihkan saat keluar mode Performa; pilihan pengguna tidak boleh ditimpa catatan itu
   [ -f $PXV ] && { grep -v '/queue/scheduler|' $PXV > $PXV.t; mv -f $PXV.t $PXV; }
   setcfg IOSCHED $1; echo "OK|$(ios_cur)"
 }
 ios_boot(){ v=$(getcfg IOSCHED); [ -n "$v" ] && ios_set $v >/dev/null 2>&1; }
-# Renderer HWUI: berlaku untuk proses aplikasi yang dibuka SETELAH diubah. Kunci: default | skiavk | skiavkt | skiagl | skiaglt (t = threaded)
 rd_del(){ resetprop --delete $1 >/dev/null 2>&1 || setprop $1 "" >/dev/null 2>&1; }
 rd_set(){ resetprop -n $1 "$2" >/dev/null 2>&1 || setprop $1 "$2" >/dev/null 2>&1; }
 rend_apply(){
@@ -1348,13 +1229,11 @@ rend_apply(){
   setcfg RENDERER $1; echo "OK|$1"
 }
 rend_boot(){ v=$(getcfg RENDERER); [ -n "$v" ] && [ "$v" != default ] && rend_apply $v >/dev/null 2>&1; }
-# GMS limiter: RUN_IN_BACKGROUND & WAKE_LOCK Google Play Services -> ignore. Mati = kembali ke "default" (bukan "allow", supaya setelan bawaan ROM utuh).
 gms_limit(){
   GMSA=com.google.android.gms/com.google.android.gms.auth.managed.admin.DeviceAdminReceiver; GMSM=com.google.android.gms/com.google.android.gms.mdm.receivers.MdmDeviceAdminReceiver
   for op in RUN_IN_BACKGROUND RUN_ANY_IN_BACKGROUND WAKE_LOCK; do
     if [ "$1" = on ]; then cmd appops set com.google.android.gms $op ignore >/dev/null 2>&1; else cmd appops set com.google.android.gms $op default >/dev/null 2>&1; fi
   done
-  # Doze GMS: keluarkan GMS dari daftar putih hemat daya sistem (sys-whitelist) + daftar putih pengguna; tanpa ini GMS kebal Doze
   if [ "$1" = on ]; then cmd deviceidle sys-whitelist -com.google.android.gms >/dev/null 2>&1; cmd deviceidle whitelist -com.google.android.gms >/dev/null 2>&1
   else cmd deviceidle sys-whitelist reset >/dev/null 2>&1; fi
   if [ "$1" = on ]; then am set-standby-bucket com.google.android.gms restricted >/dev/null 2>&1; am set-standby-bucket com.google.android.gsf restricted >/dev/null 2>&1
@@ -1365,12 +1244,10 @@ gms_limit(){
         if [ "$1" = on ]; then cmd appops set --user $u $pk $op ignore >/dev/null 2>&1; else cmd appops set --user $u $pk $op default >/dev/null 2>&1; fi
       done
     done
-    # device admin GMS (Find My Device ikut mati saat ON; hidup lagi saat OFF)
     if [ "$1" = on ]; then pm disable --user $u $GMSA >/dev/null 2>&1; pm disable --user $u $GMSM >/dev/null 2>&1
     else pm enable --user $u $GMSA >/dev/null 2>&1; pm enable --user $u $GMSM >/dev/null 2>&1; fi
   done
 }
-# F2FS GC: paksa garbage collection partisi F2FS (gc_urgent) + fstrim saat layar mati, tidak sedang main game. Ditulis sendiri.
 F2S=$DIR/f2fs.sleep; F2W=$DIR/f2fs.pid; F2L=$DIR/f2fs.last
 f2fs_dirs(){ for d in /sys/fs/f2fs/*; do [ -w "$d/gc_urgent" ] && echo "$d"; done; }
 f2fs_free(){ _t=0; for d in $(f2fs_dirs); do _f=; read -r _f 2>/dev/null < $d/free_segments; _t=$((_t + ${_f:-0})); done; echo $_t; }
@@ -1411,7 +1288,6 @@ f2fs_sync(){ # on|off
   elif [ "$1" != on ] && [ $alive = 1 ]; then kill $(cat $F2W) 2>/dev/null; rm -f $F2W; fi
 }
 f2fs_status(){ _l=0; _b=0; _a=0; [ -f $F2L ] && { IFS='|' read -r _l _b _a < $F2L; }; echo "F2FS|$(f2fs_dirs | wc -l)|${_l:-0}|${_b:-0}|${_a:-0}"; }
-# Data Saver: batasi data latar, tapi game di Daftar Game + Comatoze + Play Services dikecualikan (daftar putih) supaya online/notifikasi tetap jalan.
 DSW=$DIR/dswl
 ds_uid(){ cmd package list packages -U "$1" 2>/dev/null | grep -m1 "^package:$1 " | sed 's/.*uid:\([0-9]*\).*/\1/'; }
 ds_apply(){
@@ -1426,7 +1302,6 @@ ds_apply(){
     cmd netpolicy set restrict-background false >/dev/null 2>&1
   fi
 }
-# Doze Mode: aktifkan Doze ringan+dalam dan percepat masuknya (konstanta DeviceIdleController); nilai asli disimpan & dipulihkan saat OFF.
 DZC=$DIR/doze_const
 doze_tune(){
   if [ "$1" = on ]; then
@@ -1438,7 +1313,6 @@ doze_tune(){
     dumpsys deviceidle disable all >/dev/null 2>&1
   fi
 }
-# Aggressive Doze: layar mati (backlight 0) 2x berturut-turut (10 dtk) -> deviceidle force-idle; layar hidup -> unforce. Pemantau memakai read bawaan shell (tanpa fork) di antara transisi.
 ADZ=$DIR/adoze.pid
 adoze_wd(){
   echo $$ > $ADZ; off=0; forced=0; BL=
@@ -1458,15 +1332,8 @@ adoze_sync(){ # on|off
   elif [ "$1" != on ] && [ $alive = 1 ]; then kill $(cat $ADZ) 2>/dev/null; rm -f $ADZ; dumpsys deviceidle unforce >/dev/null 2>&1; fi
 }
 
-# ---------- FEATURE TOGGLES ----------
-# Tambah fitur baru: 1) nama di FEATS  2) case di feat()  3) default di fstate()  4) entri di FEATURES (index.html)
-# ---------- BKT: porting selektif dari "Better Kernel Tweaks" v8.1.0 (@RiProG), dibuat bisa di-ON/OFF & dipulihkan ----------
-# Yang SENGAJA tidak diambil karena bentrok dengan mode Performa/Eco/Thermal milik modul ini: set governor CPU, stune boost/prefer_idle,
-# blok GPU (throttling/force_*/power_policy/aging_mode), pemilihan IO scheduler, panic=0, tcp_ecn & syncookies.
 BK=$DIR/bkt
-# bk_wr: sama seperti tb_wr, tapi dilewati bila nilai asli tidak terbaca. Pulih hanya bila nilai masih sama dengan yang kita tulis.
 bk_wr(){ [ -w "$1" ] || return 0; if grep -q "^$1|" $BK.nodes 2>/dev/null; then echo "$2" > "$1" 2>/dev/null; return 0; fi; o=$(cat "$1" 2>/dev/null); [ -n "$o" ] || return 0; echo "$2" > "$1" 2>/dev/null; echo "$1|$o|$(cat "$1" 2>/dev/null)" >> $BK.nodes; }
-# bk_sf: set 1 flag scheduler di debugfs (on/off); keadaan awal dicatat sekali. Dilewati bila debugfs/flag tidak ada.
 SFF=/sys/kernel/debug/sched_features
 bk_sf(){ [ -w "$SFF" ] || return 0; cur=" $(cat $SFF 2>/dev/null | tr '\n' ' ') "
   case "$cur" in *" $1 "*) st=on;; *" NO_$1 "*) st=off;; *) return 0;; esac
@@ -1478,7 +1345,6 @@ bkt_on(){
   mt=0; while read -r k v _; do [ "$k" = MemTotal: ] && { mt=$v; break; }; done < /proc/meminfo
   big=0; [ "$mt" -gt 4000000 ] && big=1
   K=/proc/sys/kernel; V=/proc/sys/vm
-  # scheduler CFS (hanya ada di kernel yang masih punya tunable ini; yang tidak ada dilewati)
   bk_wr $K/perf_cpu_time_max_percent 3
   bk_wr $K/sched_autogroup_enabled 1
   bk_wr $K/sched_child_runs_first 1
@@ -1494,7 +1360,6 @@ bkt_on(){
   bk_wr $K/watchdog 0
   bk_wr $K/printk_devkmsg off
   bk_sf NEXT_BUDDY on; bk_sf TTWU_QUEUE on; bk_sf HRTICK off; bk_sf WAKEUP_PREEMPTION on
-  # VM / memori (angka mengikuti RAM: >4 GB vs lainnya)
   bk_wr $V/dirty_expire_centisecs 2000
   bk_wr $V/dirty_writeback_centisecs 1500
   bk_wr $V/page-cluster 0
@@ -1506,7 +1371,6 @@ bkt_on(){
   bk_wr $V/oom_dump_tasks 0
   if [ "$big" = 1 ]; then bk_wr $V/dirty_background_ratio 5; bk_wr $V/dirty_ratio 15; bk_wr $V/vfs_cache_pressure 40
   else bk_wr $V/dirty_background_ratio 10; bk_wr $V/dirty_ratio 25; bk_wr $V/vfs_cache_pressure 60; fi
-  # jaringan: BBR bila kernel menyediakan, TCP fast open
   case " $(rd /proc/sys/net/ipv4/tcp_available_congestion_control) " in *" bbr "*) bk_wr /proc/sys/net/ipv4/tcp_congestion_control bbr;; esac
   bk_wr /proc/sys/net/ipv4/tcp_fastopen 3
   bk_wr /proc/sys/net/ipv4/tcp_slow_start_after_idle 0
@@ -1514,6 +1378,24 @@ bkt_on(){
   bk_wr /proc/sys/net/ipv4/tcp_no_metrics_save 1
   bk_wr /proc/sys/net/ipv4/tcp_timestamps 0
   bk_wr /proc/sys/net/ipv4/tcp_mtu_probing 1
+  bk_wr /proc/sys/net/ipv4/tcp_init_cwnd 10
+  bk_wr /proc/sys/net/ipv4/tcp_keepalive_time 30
+  bk_wr /proc/sys/net/ipv4/tcp_keepalive_intvl 5
+  bk_wr /proc/sys/net/ipv4/tcp_keepalive_probes 3
+  bk_wr /proc/sys/net/ipv4/tcp_retrans_collapse 0
+  bk_wr /proc/sys/net/ipv4/tcp_notsent_lowat -1
+  bk_wr /proc/sys/net/ipv4/tcp_early_retrans 3
+  bk_wr /proc/sys/net/ipv4/tcp_frto 0
+  bk_wr /proc/sys/net/ipv4/tcp_tw_reuse 1
+  bk_wr /proc/sys/net/ipv4/tcp_fin_timeout 15
+  bk_wr $V/swappiness 180
+  bk_wr $V/vfs_cache_pressure 50
+  bk_wr $V/min_free_kbytes $((mt/100))
+  bk_wr $V/watermark_boost_factor 15000
+  bk_wr $K/sched_util_clamp_min 20
+  bk_wr $K/sched_util_clamp_min_rt_default 10
+  bk_wr $K/sched_util_clamp_max 1024
+  bk_wr $K/sched_wakeup_granularity_ns 250000
 }
 bkt_off(){
   if [ -f $BK.nodes ]; then
@@ -1531,10 +1413,6 @@ bkt_off(){
   fi
   rm -f $BK.sf
 }
-# ---------- DEXOPT: kompilasi ulang app (speed-profile / speed) di latar, dengan progres & tombol stop ----------
-# apps  = semua app pihak ketiga, filter speed-profile (terarah profil pemakaian: buka app & scroll lebih mulus, ruang kecil)
-# games = game di daftar Game, filter speed (AOT penuh: loading & jank awal lebih sedikit, ruang lebih besar)
-# reset = kembalikan app pihak ketiga ke kompilasi bawaan (cmd package compile --reset)
 DXS=$DIR/dexopt
 bgx(){ if command -v setsid >/dev/null 2>&1; then setsid sh $SELF "$@" </dev/null >/dev/null 2>&1 & else nohup sh $SELF "$@" </dev/null >/dev/null 2>&1 & fi; }
 dexopt_start(){
@@ -1572,9 +1450,6 @@ dexopt_status(){ # DEXOPT|status|mode|selesai|total|paket
   echo "DEXOPT|$st"
 }
 
-# ---------- ZRAM: preset ukuran/algoritma/swappiness, bisa dikembalikan ke bawaan ROM ----------
-# Penerapan butuh swapoff -> reset -> disksize -> mkswap -> swapon, jadi dijalankan di latar. Dijaga: RAM kosong harus cukup untuk
-# menampung isi zram saat swapoff, bila gagal ukuran lama dipasang kembali, dan bila proses terputus (reboot) ZRAM otomatis dilepas dari config.
 ZD=/sys/block/zram0; ZR=$DIR/zram; SWAPS=/proc/swaps; MEMI=/proc/meminfo
 zram_ok(){ [ -d $ZD ] && [ -e /dev/block/zram0 ] && [ -w $ZD/disksize ] && command -v mkswap >/dev/null 2>&1 && command -v swapon >/dev/null 2>&1 && command -v swapoff >/dev/null 2>&1; }
 zram_on(){ grep -q zram0 $SWAPS 2>/dev/null; }
@@ -1596,7 +1471,6 @@ zram_cycle(){ # <bytes|0> <algo|-> [mem_limit bytes]
   if [ "$_b" != 0 ]; then
     echo "$_b" > $ZD/disksize 2>/dev/null
     _d=$(rd $ZD/disksize); awk -v d="${_d:-0}" 'BEGIN{exit !(d>0)}' || { echo "ERR|kernel menolak ukuran ZRAM ini"; return 1; }
-    # batas RAM nyata yang boleh dipakai data terkompresi: bila penuh, swap-out ditolak (app ditutup) -- bukan HP macet kehabisan RAM
     [ -n "$_l" ] && [ -w $ZD/mem_limit ] && echo "$_l" > $ZD/mem_limit 2>/dev/null
     mkswap /dev/block/zram0 >/dev/null 2>&1 && swapon /dev/block/zram0 >/dev/null 2>&1
     zram_on || { echo "ERR|swapon gagal"; return 1; }
@@ -1667,8 +1541,6 @@ zram_status(){ # ZRAM|ok|RAM MB|zram MB|algo|algo tersedia|swappiness|preset|ter
   esac
   echo "ZRAM|yes|$((mt/1024))|$disk|$(zram_algo)|$(zram_algos)|$(rd /proc/sys/vm/swappiness)|$(getcfg ZRAM)|$used|$sw|$msg"
 }
-# ---------- SMOOTH: cegah Android 12+ membunuh proses anak "phantom" (sumber app/game tiba-tiba tertutup & tersendat) ----------
-# Memakai device_config max_phantom_processes + matikan monitor-nya; nilai asli dicatat dan dipulihkan saat dimatikan. Android <12: tidak melakukan apa-apa.
 SMD=$DIR/smooth
 smooth_on(){
   mkdir -p $DIR
@@ -1680,7 +1552,6 @@ smooth_on(){
   grep -q '^mc|' $SMD 2>/dev/null || echo "mc|$(device_config get activity_manager max_cached_processes 2>/dev/null)" >> $SMD
   device_config put activity_manager max_phantom_processes 2147483647 >/dev/null 2>&1
   sput global settings_enable_monitor_phantom_procs false
-  # brutal: matikan pembekuan app cache (freezer) + longgarkan batas proses cache supaya game/app latar tidak dibekukan atau dimatikan
   sput global cached_apps_freezer disabled
   device_config put activity_manager_native_boot use_freezer false >/dev/null 2>&1
   device_config put activity_manager max_cached_processes 64 >/dev/null 2>&1
@@ -1698,32 +1569,49 @@ smooth_off(){
   done < $SMD
   rm -f $SMD
 }
-wl_apply(){ # on|off: WiFi tanpa scan latar & tanpa tidur (nilai asli disimpan lalu dipulihkan)
+wl_apply(){ # on|off: WiFi latensi rendah + scan latar dimatikan + tanpa tidur (nilai asli disimpan lalu dipulihkan)
   if [ "$1" = on ]; then
     [ "$(getcfg WLO_set)" = 1 ] || { setcfg WLO_ss "$(sget_r global wifi_scan_always_enabled)"; setcfg WLO_sp "$(sget_r global wifi_sleep_policy)"; setcfg WLO_set 1; }
     sput global wifi_scan_always_enabled 0
     sput global wifi_sleep_policy 2
     cmd wifi set-scan-always-available disabled >/dev/null 2>&1
+    cmd wifi set-scan-interval-enabled disabled >/dev/null 2>&1
+    cmd wifi set-channel-set-enabled disabled >/dev/null 2>&1
+    sput global wifi_powersave 0
+    sput global wifi_mbb 0
+    sput global wifi_scan_always_enabled 0
+    sput system wifi_power_save 0
   else
     [ "$(getcfg WLO_set)" = 1 ] || return 0
     v=$(getcfg WLO_ss); if [ -z "$v" ] || [ "$v" = null ]; then sdel global wifi_scan_always_enabled; else sput global wifi_scan_always_enabled "$v"; fi
     v=$(getcfg WLO_sp); if [ -z "$v" ] || [ "$v" = null ]; then sdel global wifi_sleep_policy; else sput global wifi_sleep_policy "$v"; fi
+    sput global wifi_powersave 1 2>/dev/null; sput global wifi_mbb 1 2>/dev/null
     setcfg WLO_set 0
   fi
 }
-FEATS="framepace f2fsgc gamefps gamethermal nothermal doze datasaver wifilatency bootapply dnd fastcharge autocut bypass gamebypass preload gamednd gameprofile gameclean touchboost perfx ecox lessdbg fpsgooff gmslimit aggrdoze hzlock120 hzforce bkt smooth fpsrec threadpin scrollboost chglock gamecam gamecall fpsov"
+FEATS="framepace f2fsgc gamefps gamethermal nothermal doze datasaver wifilatency bootapply dnd fastcharge autocut bypass gamebypass preload gamednd gameprofile gameclean touchboost perfx ecox lessdbg fpsgooff gmslimit aggrdoze hzlock120 hzforce bkt smooth fpsrec threadpin scrollboost chglock gamecam gamecall gpuoc  netboost fastload bootanim"
+gofeat(){ # terapkan/lepas fitur khusus game (dipanggil saat masuk/keluar game)
+  case $1 in
+    netboost) if [ "$2" = on ]; then nb_on >/dev/null 2>&1; : > $DIR/nb_game; else rm -f $DIR/nb_game; nb_off >/dev/null 2>&1; fi;;
+    touchboost) if [ "$2" = on ]; then touch_on; else touch_off; fi;;
+    wifilatency) if [ "$2" = on ]; then wm=enabled; else wm=disabled; fi; cmd wifi force-hi-perf-mode $wm >/dev/null 2>&1; cmd wifi force-low-latency-mode $wm >/dev/null 2>&1; wl_apply $2;;
+  esac
+}
 feat(){ # name on|off
   case $1 in
     nothermal) if [ "$2" = on ]; then thermal off; else thermal on; fi; return;;
-    touchboost) if [ "$2" = on ]; then touch_on; else touch_off; fi;;
     scrollboost) if [ "$2" = on ]; then scroll_on; else scroll_off; fi;;
-    fpsov) setcfg "F_$1" $2; return;;
     chglock) chg_lock $2; return;;
+    gpuoc) if [ "$2" = on ]; then setcfg GPU_OC on; else setcfg GPU_OC off; fi; [ "$(curmode)" = perf ] && gpu_mode perf; echo "OK|GPU Overclock $2 (berlaku di mode Performa)"; return;;
     gamecam) setcfg "F_$1" $2; if [ "$2" = on ]; then [ -f $DIR/ingame ] && gcam_on; else gcam_off; fi; game_sync; return;;
     gamecall) setcfg "F_$1" $2; if [ "$2" = on ]; then [ -f $DIR/ingame ] && gcall_on; else gcall_off; fi; game_sync; return;;
     bkt) if [ "$2" = on ]; then bkt_on; else bkt_off; fi;;
     smooth) if [ "$2" = on ]; then smooth_on; else smooth_off; fi;;
     f2fsgc) setcfg "F_$1" $2; f2fs_sync $2; return;;
+    fastload) setcfg "F_$1" $2; [ "$2" = on ] || fl_off; return;;
+    bootanim) setcfg "F_$1" $2; if [ "$2" = on ]; then : > $DIR/f_nobootanim; else rm -f $DIR/f_nobootanim; fi
+      if [ -f /data/adb/modules/comatoze_zygisk/post-fs-data.sh ]; then echo "OK|Animasi boot $2 (berlaku mulai reboot berikutnya)"; else echo "ERR|Komponen boot belum terpasang: buka ulang aplikasi lalu reboot sekali"; fi; return;;
+    netboost|wifilatency|touchboost) setcfg "F_$1" $2; [ -f $DIR/ingame ] && gofeat $1 $2; return;;   # fitur game: hanya aktif saat di dalam game
     gmslimit) setcfg "F_$1" $2; gms_limit $2; return;;
     aggrdoze) setcfg "F_$1" $2; adoze_sync $2; return;;
     lessdbg) setcfg "F_$1" $2; if [ "$2" = on ]; then dbg_off; else dbg_on; fi; return;;
@@ -1759,19 +1647,11 @@ feat(){ # name on|off
     gameclean) setcfg "F_$1" $2; game_sync; return;;
     threadpin) setcfg "F_$1" $2; game_sync; return;;
     fpsrec) setcfg "F_$1" $2; game_sync; [ "$2" = on ] && rec_kick; return;;
-    wifilatency) if [ "$2" = on ]; then wm=enabled; else wm=disabled; fi; cmd wifi force-hi-perf-mode $wm >/dev/null 2>&1; cmd wifi force-low-latency-mode $wm >/dev/null 2>&1; wl_apply $2;;
     fastcharge|autocut|bypass) setcfg "F_$1" $2; chg_sync; return;;
     preload|gamednd) setcfg "F_$1" $2; game_sync; return;;
     doze) setcfg "F_$1" $2; doze_tune $2; return;;
     datasaver) setcfg "F_$1" $2; ds_apply $2; return;;
     bootapply) [ "$2" = on ] && rm -f $DIR/skip || touch $DIR/skip; return;;
-    # Khusus ROM yang refresh rate-nya nggak mau nempel ke Hz tertinggi (mis. XOS) walau peak_refresh_rate sudah
-    # benar: transaksi binder SurfaceFlinger 1035 memaksa (i32 0) / melepas (i32 1) logika auto-switch bawaan ROM.
-    # CATATAN: efeknya SANGAT lengket di sejumlah unit -- begitu di-ON, mode lain (Balance/Eco) bisa ikut
-    # kekunci ke Hz tertinggi sampai di-OFF lagi (atau reboot). Makanya ini fitur terpisah yang harus dinyalakan
-    # manual, BUKAN otomatis nyala tiap pilih mode Performa, supaya nggak diam-diam ngerusak mode lain.
-    # Kunci Hz lewat SurfaceFlinger + user_refresh_rate/miui_refresh_rate, meniru aplikasi Refresh Rate Tool (lihat blok "KUNCI Hz VIA SURFACEFLINGER").
-    # Hz yang dikunci = Hz mode sekarang (RHZ); tanpa RHZ dipakai Hz tertinggi. Mati = kunci SurfaceFlinger dilepas.
     hzforce) t=$(getcfg RHZ); [ -n "$t" ] || t=$(rlist | tail -1)
       if [ "$2" = on ]; then
         [ -n "$(sf_idx $t)" ] || { echo "ERR|daftar mode layar tidak terbaca atau $t Hz tidak ada di sana (lihat: probe)"; return; }
@@ -1797,10 +1677,12 @@ fstate(){
   case $1 in
     nothermal) [ "$(getcfg THERMAL)" = off ] && echo on || echo off;;
     fpsgooff) fpsgo_alt && { v=$(getcfg F_fpsgooff); echo ${v:-off}; return; }; v=$(rd "$FPSGO_N"); [ "$v" = 0 ] && echo on || echo off;;
+    netboost) [ "$(getcfg F_netboost)" = on ] && echo on || echo off;;
     gamefps) [ "$(getprop debug.graphics.game_default_frame_rate.disabled)" = true ] && echo on || echo off;;
     dnd) case "$(sget global zen_mode)" in 0|null|"") echo off;; *) echo on;; esac;;
     bootapply) [ -f $DIR/skip ] && echo off || echo on;;
     doze) v=$(getcfg F_doze); echo ${v:-on};;
+    gpuoc) [ "$(getcfg GPU_OC)" = on ] && echo on || echo off;;
     threadpin) v=$(getcfg F_threadpin); echo ${v:-on};;
     fpsrec) v=$(getcfg F_fpsrec); echo ${v:-on};;
     hzforce) hz_lock_on;;
@@ -1810,7 +1692,6 @@ fstate(){
   esac
 }
 
-# ---------- DEVICE INFO / PROBE ----------
 soc(){ s=$(getprop ro.soc.model); [ -z "$s" ] && s=$(getprop ro.board.platform); [ -z "$s" ] && s=$(getprop ro.hardware); echo $s; }
 gpu_type(){
   if [ -d /sys/class/kgsl/kgsl-3d0 ]; then echo adreno
@@ -1866,6 +1747,7 @@ probe(){
   for d in mtk-mst-div-chg mtk-slv-div-chg mtk-master-charger mtk-slave-charger charger; do echo "  [$d] input_current_limit=$(rd $PS/$d/input_current_limit) constant_charge_current_max=$(rd $PS/$d/constant_charge_current_max) online=$(rd $PS/$d/online)"; done
   echo "kandidat yang ada di perangkat:"
   chg_cands | awk '!s[$0]++' | while IFS='|' read -r a b c; do [ -e "$a" ] && echo "  $a = $(rd $a) (stop=$b)"; done
+  echo "== TEKSTUR (ANGLE) =="; tex_diag 2>&1
   echo "== IO / MEM =="
   for b in /sys/block/sda /sys/block/mmcblk0; do [ -f $b/queue/scheduler ] && echo "$(basename $b): $(cat $b/queue/scheduler)"; done
   echo "zram: $(rd /sys/block/zram0/disksize) swappiness=$(rd /proc/sys/vm/swappiness)"
@@ -1877,6 +1759,7 @@ probe(){
   echo "-- suhu zona termal sekarang:"; for z in $TZD/thermal_zone*; do echo "  $(rd $z/type)=$(rd $z/temp)"; done 2>/dev/null | head -n 30
   echo "-- clock CPU (cur/min/max):"; for p in $CPU/policy*; do echo "  $(basename $p): $(rd $p/scaling_cur_freq) / $(rd $p/scaling_min_freq) / $(rd $p/scaling_max_freq) gov=$(rd $p/scaling_governor)"; done
   echo "-- GPU: $(gpu_live) mode_gpu_fix=$(rd /proc/gpufreqv2/fix_target_opp_index)"
+  echo "-- GPU OPP: indeks_aman=$(gpu_opp_idx) GPU_OC=$(getcfg GPU_OC) | tabel kerja (3 baris): $(head -n 3 /proc/gpufreqv2/gpu_working_opp_table 2>/dev/null | tr '\n' ' ')"
   echo "-- game.log:"; tail -n 20 $DIR/game.log 2>/dev/null
   echo "-- suhu saat mode Performa (perf.log, terbaru di bawah):"; tail -n 40 $DIR/perf.log 2>/dev/null
   echo "-- sebab game/app berhenti (ApplicationExitInfo, per game):"
@@ -1889,13 +1772,10 @@ probe(){
   cat $OUT
 }
 
-# ---------- CHARGING (deteksi node otomatis, diverifikasi lewat status baterai) ----------
 PS=/sys/class/power_supply
 BAT=$PS/battery
 bg(){ if command -v setsid >/dev/null 2>&1; then setsid sh $SELF $1 </dev/null >/dev/null 2>&1 & else nohup sh $SELF $1 </dev/null >/dev/null 2>&1 & fi; }
 plugged(){ for n in usb ac wireless; do [ "$(rd $PS/$n/online)" = 1 ] && return 0; done; return 1; }
-# Metode bypass (prompt pengguna): nol-kan node limit arus/tegangan pada perangkat power_supply ber-atribut "health".
-# Nilai asli disimpan dulu lalu dipulihkan; node tanpa nilai asli dikembalikan ke 1000000000.
 chg_dirs(){ [ -f $DIR/chgd ] || find /sys/devices -name health -exec dirname {} + 2>/dev/null > $DIR/chgd; }   # cache direktori power_supply ber-atribut "health"
 chg_scan(){
   chg_dirs; b=$(cat $DIR/chgd 2>/dev/null); : > $DIR/chgn
@@ -1919,9 +1799,6 @@ chg_set(){ # stop|res
     rm -f $DIR/chgsave
   fi
 }
-# Mesin charging v3: coba beberapa metode, ukur hasilnya lewat status & arus baterai, dan TUMPUK metode yang sebagian berhasil
-# (perangkat dual-charger: charger utama + divider/charge-pump perlu dimatikan bersamaan).
-# $DIR/chgm berisi satu baris per metode: node|nilai_stop|nilai_asli.  $DIR/chgq = full | partial|awal_mA|akhir_mA.
 chg_isch(){ [ "$(rd $BAT/status)" = Charging ]; }
 chg_cur(){ v=$(rd $BAT/current_now); case "$v" in ''|*[!0-9-]*) v=0;; esac; echo $v; }
 chg_apply(){ [ -e "$1" ] && { chmod 644 "$1" 2>/dev/null; echo "$2" > "$1" 2>/dev/null; }; }
@@ -1935,12 +1812,10 @@ chg_cands(){ # node|nilai_stop|nilai_resume   (urutan = prioritas)
   echo "$PS/tran-auto-test/stop_chg|1|0"
   echo "/sys/class/qcom-battery/input_suspend|1|0"
   echo "/proc/mtk_battery_cmd/current_cmd|0 1|0 0"
-  # penemuan otomatis node vendor (nama mengandung disable_charg / charging_enable / input_suspend / bypass, di jalur charger/baterai)
   find /sys/devices/platform -maxdepth 4 -type f \( -name '*disable_charg*' -o -name '*charging_enable*' -o -name '*chg_enable*' -o -name '*charge_enable*' -o -name '*input_suspend*' -o -name '*bypass*' \) 2>/dev/null \
   | grep -i 'charg\|batt\|chg\|power\|usb' | while IFS= read -r f; do
     case "${f##*/}" in *disable*|*suspend*|*bypass*) echo "$f|1|0";; *) echo "$f|0|1";; esac
   done
-  # limit arus tiap charger (utama + divider/charge-pump): nol-kan
   for d in $PS/mtk-mst-div-chg $PS/mtk-slv-div-chg $PS/mtk-master-charger $PS/mtk-slave-charger $PS/charger; do
     echo "$d/input_current_limit|0|0"; echo "$d/constant_charge_current_max|0|0"; echo "$d/constant_charge_current|0|0"
   done
@@ -1954,12 +1829,6 @@ chg_pick(){ # 0=metode ditemukan (full/partial), 1=belum bisa diverifikasi (belu
   base=$(chg_cur); b0=$base; kept=0
   echo "arus awal: $((base/1000)) mA" >> $DIR/chglog
   while IFS='|' read -r cn cs cr; do
-    # Catatan: sebelumnya di sini ada cek `[ -w "$cn" ] || continue` sebelum mencoba menulis. Di sejumlah node
-    # vendor MTK (tran_aichg_disable_charger, stop_chg, mtk_battery_cmd/current_cmd, dan node arus di
-    # mtk-master-charger -- IC pengisian yang sebenarnya aktif) cek `-w` itu salah: izin file kelihatan oke tapi
-    # access() gagal lewat SELinux, jadi node-node paling ampuh itu terlewat diam-diam tanpa pernah dicoba maupun
-    # tercatat di log. Sekarang kita cukup pastikan file-nya ADA (`-e`), lalu LANGSUNG coba tulis -- kalau memang
-    # benar-benar tidak bisa ditulis, itu akan gagal wajar dan tetap tercatat sebagai GAGAL di log (bukan hilang).
     [ -e "$cn" ] || { echo "LEWAT   $cn (node tidak ada)" >> $DIR/chglog; continue; }
     co=$(rd "$cn")
     [ "$co" = "$cs" ] && { echo "LEWAT   $cn (nilai sudah $cs)" >> $DIR/chglog; continue; }
@@ -1988,14 +1857,10 @@ chg_hold(){ while IFS='|' read -r cn cs cr; do [ -n "$cn" ] && { if [ "$cn" = LI
 chg_resume(){ chg_unwind; while IFS='|' read -r cn cs co; do [ -n "$cn" ] && { if [ "$cn" = LIMIT ]; then chg_set res; else chg_apply "$cn" "$co"; fi; }; done < $DIR/chgm; }
 chg_stop(){ if [ -s $DIR/chgm ]; then chg_hold; return 0; fi; chg_pick; }
 chg_reset(){ [ -s $DIR/chgm ] && chg_resume; chg_unwind; rm -f $DIR/chgm $DIR/chgq $DIR/chgfail $DIR/chglog $DIR/chgc.lst $DIR/chgn $DIR/chgd $DIR/nonodes; echo OK; }
-# Fast Charging (metode modul fast_charging): paksa status baterai "Good" dan charge_control_limit 0,
-# supaya kondisi "warm"/limit suhu tidak menurunkan arus pengisian.
 chg_fast(){
   chg_dirs
   while read d; do w 0 $d/charge_control_limit; w Good $d/health; done < $DIR/chgd
 }
-# Kunci Kecepatan Charging (fitur "chglock"): paksa node pengisian ke kecepatan maksimum (best-effort; node yang tidak
-# ada/ditulis dilewati). Nilai asli dicatat di $DIR/chglock.orig dan dipulihkan saat OFF. Ditegaskan tiap siklus chg_wd.
 chg_lock(){
   if [ "$1" = on ]; then
     chg_dirs
@@ -2024,7 +1889,7 @@ chg_wd(){
   while :; do
     lvl=; read -r lvl 2>/dev/null < $BAT/capacity; lvl=${lvl:-0}; want=res   # siklus tanpa fork (builtin read/cfgv)
     cfgv F_bypass; [ "$CV" = on ] && want=stop
-    cfgv F_gamebypass; [ "$CV" = on ] && [ -f $DIR/ingame ] && want=stop
+    if [ -f $DIR/ingame ]; then _ig=; read -r _ig < $DIR/ingame 2>/dev/null; [ "$(gpx "$_ig" GPB F_gamebypass off)" = on ] && want=stop; fi   # per game (GPB) atau ikut saklar global
     cfgv F_autocut; if [ "$CV" = on ]; then
       cfgv CUT; cut=${CV:-80}
       if [ "$lvl" -ge "$cut" ]; then want=stop; elif [ "$held" = 1 ] && [ "$lvl" -gt $((cut-5)) ]; then want=stop; fi
@@ -2041,27 +1906,17 @@ chg_wd(){
     echo $held > $DIR/chgheld
     cfgv F_fastcharge; [ "$want" = res ] && [ "$held" = 0 ] && [ "$CV" = on ] && plugged && chg_fast
     cfgv F_chglock; [ "$CV" = on ] && plugged && chg_lock on
-    # Saat metode sedang "held" (bypass/auto-cut aktif & terkunci), charger HAL MTK sering menimpa balik nilai kita
-    # tiap siklusnya -> arus sempat "bocor naik" dulu sebelum kita tegaskan ulang. Perpendek jeda jadi 1 detik di
-    # kondisi ini (vs 5 detik saat idle) supaya arus yang bocor di antara dua penegasan jauh lebih kecil & singkat.
     if [ "$held" = 1 ]; then sleep 1; else sleep 5; fi
   done
 }
 chg_sync(){
-  on=0; for f in fastcharge autocut bypass gamebypass; do [ "$(getcfg F_$f)" = on ] && on=1; done
+  on=0; for f in fastcharge autocut bypass gamebypass; do [ "$(getcfg F_$f)" = on ] && on=1; done; grep -q '^GPB_[A-Za-z0-9_.]*=on' $CFG 2>/dev/null && on=1
   alive=0; [ -f $DIR/chg.pid ] && kill -0 $(cat $DIR/chg.pid) 2>/dev/null && alive=1
   if [ $on = 1 ] && [ $alive = 0 ]; then bg chg_wd
   elif [ $on = 0 ] && [ $alive = 1 ]; then kill $(cat $DIR/chg.pid); rm -f $DIR/chg.pid; [ -s $DIR/chgm ] && chg_resume; echo 0 > $DIR/chgheld; fi
 }
 
-# ---------- GAME: preload, DND otomatis, FPS ----------
 fg_pkg(){ dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | sed 's/.* \([A-Za-z0-9_.]*\)\/.*/\1/'; }
-# game_fg: game di daftar yang sedang di depan, TANPA dumpsys. `dumpsys window` men-dump seluruh state WindowManager dan
-# memegang lock global WMS; dipanggil berulang (tiap 4 dtk oleh game_wd) itu bisa menunda dispatch sentuhan -> touch "ngelag"
-# periodik. Proses app yang sedang di depan punya oom_score_adj 0 (FOREGROUND_APP_ADJ), cukup baca /proc (murah, tanpa lock).
-# Daftar game kosong / tidak ada proses game yang hidup -> tidak ada pekerjaan sama sekali.
-# top_tasks: daftar pid yang sedang di depan menurut kernel (cpuctl top-app). Ini sumber paling akurat & murah
-# (satu read file, tanpa fork, tanpa lock WMS). Ada di semua Android (cgroup v1 cpuctl). Di HP ini /dev/cpuctl/top-app/tasks.
 top_tasks(){ # -> "pid pid pid"
   for _tf in /dev/cpuctl/top-app/tasks /dev/cpuctl/top-app/cgroup.procs /sys/fs/cgroup/top-app/tasks /sys/fs/cgroup/top-app/cgroup.procs; do
     [ -r "$_tf" ] || continue
@@ -2070,10 +1925,11 @@ top_tasks(){ # -> "pid pid pid"
   done
   echo ""
 }
-pid_top(){ # <pid>: proses di depan? (ada di cpuctl top-app, ATAU oom_score_adj 0, ATAU top-app di cgroup) - builtin, tanpa fork
+pid_top(){ # <pid>: proses di depan? (cpuctl top-app, cpuset /top-app, oom_score_adj 0, ATAU top-app di cgroup) - builtin, tanpa fork
   case " $(top_tasks) " in *" $1 "*) return 0;; esac
   _a=; read -r _a 2>/dev/null < /proc/$1/oom_score_adj || return 1
   [ "$_a" = 0 ] && return 0
+  _cs=; read -r _cs 2>/dev/null < /proc/$1/cpuset; case "$_cs" in *top-app*) return 0;; esac
   while IFS= read -r _l; do case $_l in *top-app*) return 0;; esac; done 2>/dev/null < /proc/$1/cgroup
   return 1
 }
@@ -2084,14 +1940,21 @@ game_fgp(){ # game dari daftar yang sedang di layar -> "paket pid" (deteksi lang
     [ -n "$g" ] || continue
     for pid in $(pidof $g 2>/dev/null); do
       case "$_tps" in *" $pid "*) echo "$g $pid"; return 0;; esac
-      pid_top $pid && { echo "$g $pid"; return 0; }
     done
   done < $DIR/games.txt
+  _bg=; _bp=0
+  while IFS= read -r g; do
+    [ -n "$g" ] || continue
+    for pid in $(pidof $g 2>/dev/null); do
+      pid_top $pid && [ "$pid" -gt "$_bp" ] && { _bg=$g; _bp=$pid; }
+    done
+  done < $DIR/games.txt
+  [ -n "$_bg" ] && echo "$_bg $_bp"
+  return 0
 }
 game_fg(){ set -- $(game_fgp); echo $1; }
 glog(){ echo "$(date +%H:%M:%S) $*" >> $DIR/game.log; [ "$(stat -c %s $DIR/game.log 2>/dev/null || echo 0)" -gt 4096 ] && { tail -n 20 $DIR/game.log > $DIR/game.log.t; mv -f $DIR/game.log.t $DIR/game.log; }; }
-# ---------- CEK VERSI: bukti versi mana yang SEBENARNYA terpasang & jalan (modul, WebUI, aplikasi) ----------
-SCRIPT_VER=2.97.8
+SCRIPT_VER=2.100.55
 ver_check(){
   echo "skrip_berjalan=$SCRIPT_VER ($SELF)"
   for d in /data/adb/modules /data/adb/modules_update; do
@@ -2131,8 +1994,36 @@ games(){ case $1 in
   add) grep -qx "$2" $DIR/games.txt 2>/dev/null || { echo $2 >> $DIR/games.txt; gfx_apply_all; };;
   del) grep -vx "$2" $DIR/games.txt > $DIR/games.t; mv $DIR/games.t $DIR/games.txt; setcfg "GPM_$2" ""; setcfg "GPH_$2" "";;
 esac; }
+FL=$DIR/fl
+fl_off(){ # kembalikan read-ahead & CPU min freq yang dinaikkan saat memuat game
+  [ -f $FL.ra ] && { while IFS='|' read -r q v; do [ -w "$q" ] && echo "$v" > "$q" 2>/dev/null; done < $FL.ra; rm -f $FL.ra; }
+  [ -f $FL.cpu ] && { while IFS='|' read -r pf mn t; do [ "$(rd $pf)" = "$t" ] && echo "$mn" > $pf 2>/dev/null; done < $FL.cpu; rm -f $FL.cpu; }
+  rm -f $FL.on
+}
+fl_warm(){ # panaskan cache file game (APK, lib, odex, obb) maks ~600MB, hanya bila RAM lega
+  [ "$(meminfo_kb MemAvailable)" -lt 2000000 ] 2>/dev/null && return 0
+  lim=$((600*1048576)); used=0
+  for f in $( { for a in $(pm path $1 | sed 's/package://'); do d=$(dirname $a); ls $a $d/lib/arm64/* $d/oat/arm64/* 2>/dev/null; done; ls /sdcard/Android/obb/$1/* 2>/dev/null; } ); do
+    [ -f "$f" ] || continue; sz=$(stat -c %s "$f"); [ $((used+sz)) -gt $lim ] && continue
+    cat "$f" > /dev/null 2>&1; used=$((used+sz))
+  done
+}
+fl_on(){ # $1=paket $2=pid game. Dipanggil saat game dibuka: percepat pemuatan ~45 dtk lalu kembalikan
+  fl_off; : > $FL.on
+  for q in /sys/block/*/queue/read_ahead_kb; do [ -w "$q" ] || continue; b=${q#/sys/block/}; b=${b%%/*}
+    case $b in loop*|ram*|zram*) continue;; esac
+    echo "$q|$(rd $q)" >> $FL.ra; echo 2048 > $q 2>/dev/null; done
+  for pf in $CPU/policy*/scaling_min_freq; do [ -w "$pf" ] || continue; d=${pf%/*}
+    mx=$(rd $d/cpuinfo_max_freq); mn=$(rd $pf); [ -n "$mx" ] && [ -n "$mn" ] || continue
+    t=$((mx*65/100)); [ $t -gt $mn ] || continue
+    echo $t > $pf 2>/dev/null; echo "$pf|$mn|$(rd $pf)" >> $FL.cpu; done
+  [ -n "$2" ] && { ionice -c 1 -n 0 -p $2 >/dev/null 2>&1; renice -n -8 -p $2 >/dev/null 2>&1; }
+  ( sleep 45; fl_off ) </dev/null >/dev/null 2>&1 &
+  fl_warm $1
+  glog "fast loading aktif $1"
+}
+fastpre(){ [ "$(getcfg F_fastload)" = on ] && fl_warm $1; }   # dipanggil Game Space sebelum game diluncurkan
 preload(){ [ "$(meminfo_kb MemAvailable)" -lt 2500000 ] 2>/dev/null && return 0   # RAM tersedia <2.5 GB: lewati (rebutan memori dengan game)
-  # apk/lib/oat/obb + aset non-media di Android/data/<pkg>/files -> page cache (batas ${PRELOAD_MB:-800} MB)
   lim=$((${PRELOAD_MB:-800}*1048576)); used=0; L=$DIR/pl.$$.lst
   { for a in $(pm path $1 | sed 's/package://'); do d=$(dirname $a); ls $a $d/lib/arm64/* $d/oat/arm64/* 2>/dev/null; done
     ls /sdcard/Android/obb/$1/* 2>/dev/null
@@ -2144,18 +2035,16 @@ preload(){ [ "$(meminfo_kb MemAvailable)" -lt 2500000 ] 2>/dev/null && return 0 
   done < $L
   rm -f $L
 }
-# Ide fitur game terinspirasi dari CMD-Tweaks (t.me/HoyoSlave); kode ditulis ulang.
 gclean(){ for p in $(pm list packages -3 | sed 's/package://'); do [ "$p" = "$1" ] || [ "$p" = com.comatoze ] || cmd activity kill --user 0 $p >/dev/null 2>&1; done; }   # per paket pihak ketiga selain game & Comatoze. TANPA kill-all global: kill-all bisa mematikan proses pendamping game yang sedang dimuat (penyebab game 'mental' saat dibuka)
 mode_restore(){
   m=$(getcfg MODE); [ "$m" = auto ] && m=balance
   if [ "$m" = custom ]; then batsaver custom; while IFS='|' read -r k a; do [ -n "$a" ] && NOSAVE=1 sh $SELF $a; done < $CUS
   else set_mode $m temp; fi
 }
-# Profil per game: GPM_<paket> (perf|plite|balance|eco|skip) dan GPH_<paket> (Hz); kosong = ikut profil global (GP_MODE/GP_HZ). skip = jangan ubah apa pun untuk game itu.
-gp_enter(){ [ -f $DIR/prof_on ] && return
+gp_enter(){ [ -f $DIR/prof_on ] && [ -n "$(cat $DIR/prof_on 2>/dev/null)" ] && [ "$(cat $DIR/prof_on)" = "$1" ] && return
   gm=$(getcfg "GPM_$1"); gh=$(getcfg "GPH_$1")
   [ "$gm" = skip ] && return 0
-  touch $DIR/prof_on
+  echo "$1" > $DIR/prof_on
   [ -n "$gm" ] || gm=$(getcfg GP_MODE); [ -n "$gh" ] || gh=$(getcfg GP_HZ)
   set_mode ${gm:-perf} temp   # set_mode sudah memasang Hz modenya (Performa 120 / Balance 90 / Eco 60) dan mengunci mode layar
   [ -n "$gh" ] && { gh=$(hz_snap $gh); [ -n "$gh" ] && refresh $gh q >/dev/null; }   # Hz pilihan game menimpa Hz mode; tanpa pilihan -> ikut Hz mode
@@ -2168,16 +2057,32 @@ gp_game(){ # <paket> <mode|-> <hz|->  : simpan profil satu game ("-" = ikut glob
   case $2 in -|perf|plite|balance|eco|skip) ;; *) echo "ERR|mode tidak dikenal"; return 1;; esac
   case $3 in -|[0-9]|[0-9][0-9]|[0-9][0-9][0-9]) ;; *) echo "ERR|Hz tidak valid"; return 1;; esac
   m=$2; h=$3; [ "$m" = - ] && m=; [ "$h" = - ] && h=
-  setcfg "GPM_$1" "$m"; setcfg "GPH_$1" "$h"; echo OK
+  setcfg "GPM_$1" "$m"; setcfg "GPH_$1" "$h"
+  game_sync
+  [ "$(cat $DIR/ingame 2>/dev/null)" = "$1" ] && ( rm -f $DIR/prof_on; gp_enter "$1" ) </dev/null >/dev/null 2>&1 &
+  echo OK
 }
+gpx(){ _gv=$(getcfg "$2_$1"); case $_gv in on|off) echo $_gv; return;; esac; _gv=$(getcfg "$3"); echo ${_gv:-${4:-off}}; }
+gp_opt(){ # <paket> <GPT|GPF|GPC|GPE|GPD|GPR|GPO> <on|off|->  : override per game ('-' = ikut global)
+  case $1 in ''|*[!A-Za-z0-9_.]*) echo "ERR|nama paket tidak valid"; return 1;; esac
+  case $2 in GPT|GPF|GPC|GPE|GPD|GPR|GPN|GPO|GPK|GPL|GPB|GPP|GPQ|GPW|GPJ|GPS|GPY) ;; *) echo "ERR|opsi tidak dikenal"; return 1;; esac
+  case $3 in on|off) setcfg "$2_$1" "$3";; -) setcfg "$2_$1" "";; *) echo "ERR|nilai tidak valid"; return 1;; esac
+  game_sync
+  if [ "$(cat $DIR/ingame 2>/dev/null)" = "$1" ]; then
+    case $2 in
+      GPO) [ "$(curmode)" = perf ] && gpu_mode perf;;
+      GPK) if [ "$(gpx $1 GPK F_gamecam off)" = on ]; then gcam_on; else gcam_off; fi;;
+      GPL) if [ "$(gpx $1 GPL F_gamecall off)" = on ]; then gcall_on; else gcall_off; fi;;
+      GPB) chg_sync;;
+      GPN|GPQ|GPW|GPY|GPS) gfeat_leave; gfeat_enter $1;;
+      GPJ) if [ "$(gpx $1 GPJ F_fastload off)" = on ]; then fl_on $1 "$(game_fgp | cut -d' ' -f2)" </dev/null >/dev/null 2>&1 & else fl_off; fi;;
+    esac
+  fi
+  echo OK; }
+gp_any(){ grep -qE '^GP[A-Z]_[A-Za-z0-9_.]+=[a-z0-9]' $CFG 2>/dev/null; }   # ada game yang punya profil sendiri
 gp_leave(){ [ -f $DIR/prof_on ] || return; rm -f $DIR/prof_on; mode_restore; }
-# Thermal otomatis saat game (fitur gamethermal): masuk game -> thermal dimatikan SEMENTARA ("temp" = tidak mengubah setelan THERMAL yang tersimpan),
-# keluar game -> dihidupkan lagi. Bila pengguna memang mematikan thermal secara permanen (THERMAL=off), tidak ada yang diubah dan tidak dihidupkan balik.
-# Penanda $DIR/gth_on = thermal sedang dimatikan oleh fitur ini (dibersihkan saat boot karena kondisi thermal ikut ter-reset).
 gth_on(){ [ -f $DIR/gth_on ] && return 0; [ "$(getcfg THERMAL)" = off ] && return 0; : > $DIR/gth_on; thermal off temp >/dev/null 2>&1; }
 gth_off(){ [ -f $DIR/gth_on ] || return 0; rm -f $DIR/gth_on; [ "$(getcfg THERMAL)" = off ] || thermal on temp >/dev/null 2>&1; }
-# ---------- BLOKIR KAMERA & TELEFONI SAAT GAME (fitur gamecam & gamecall) ----------
-# appops ignore per paket saat masuk game; revert ke default saat keluar. Daftar paket disimpan di .list untuk revert persis.
 GCAM=$DIR/gcam_on; GCALL=$DIR/gcall_on
 ao_set(){ cmd appops set "$1" "$2" "$3" >/dev/null 2>&1; }
 gcam_on(){ [ -f $GCAM ] && return 0; : > $GCAM; : > $GCAM.list
@@ -2196,13 +2101,6 @@ gcall_off(){ [ -f $GCALL ] || return 0; while IFS= read -r _p; do
     [ -n "$_p" ] || continue
     for _o in DIAL_CALL ANSWER_PHONE_CALLS RECEIVE_SMS SEND_SMS READ_SMS PHONE RECORD_AUDIO; do ao_set "$_p" "$_o" default; done
   done < $GCALL.list 2>/dev/null; rm -f $GCALL $GCALL.list; }
-# ---------- FRAME PACING (penstabil FPS) ----------
-# Berlaku hanya saat game dari Daftar Game ada di depan (seperti Thermal Otomatis), dipulihkan saat keluar game -> tidak menguras baterai di luar game.
-# Yang diubah (hanya node yang benar-benar ada & berhasil ditulis; jumlahnya dilaporkan ke WebUI):
-#  - CPU schedutil: up_rate_limit_us 500 (naik clock cepat) + down_rate_limit_us 20000 (clock ditahan ~2 frame, tidak jatuh di tengah frame)
-#  - GPU devfreq: polling_interval cepat, upthreshold lebih rendah (naik lebih awal), downdifferential lebih lebar (tidak turun terlalu cepat)
-#  - CPU idle: state tidur dalam dimatikan (latensi bangun kecil = waktu frame lebih rata)
-# Nilai asli dicatat sekali per node di $FPV dan ditulis balik oleh fp_off.
 FPV=$DIR/fpvals
 FPP=$DIR/fpprops
 CPUD=/sys/devices/system/cpu
@@ -2210,6 +2108,7 @@ fpw(){ # node nilai
   [ -e "$1" ] || return 0
   _fo=$(cat "$1" 2>/dev/null); [ -n "$_fo" ] || return 0
   grep -q "^$1|" $FPV 2>/dev/null || echo "$1|$_fo" >> $FPV
+  [ "$_fo" = "$2" ] && { FPN=$((FPN+1)); return 0; }   # sudah bernilai sama (penegasan tiap 30 dtk): jangan ditulis ulang, menulis ulang node GPU/DVFS berulang bisa memicu glitch/crash
   chmod 644 "$1" 2>/dev/null; echo "$2" > "$1" 2>/dev/null
   [ "$(cat "$1" 2>/dev/null)" = "$2" ] && FPN=$((FPN+1))
   return 0; }
@@ -2217,7 +2116,6 @@ fpp(){ # prop nilai: simpan nilai asli sekali ($FPP), lalu set
   grep -q "^$1|" $FPP 2>/dev/null || echo "$1|$(getprop $1)" >> $FPP
   setprop "$1" "$2" 2>/dev/null; }
 fp_alt(){ # knob pengganti FPSGO + penstabil tambahan (node tidak ada = dilewati)
-  # jalur tetap (kernel MTK biasa)
   for _n in /sys/module/ged/parameters/ged_boost_enable /sys/module/ged/parameters/gx_game_mode /sys/module/ged/parameters/gx_boost_on /sys/module/ged/parameters/enable_game_self_frc_detect /sys/module/ged/parameters/boost_gpu_enable /sys/module/ged/parameters/enable_gpu_boost; do fpw $_n 1; done
   fpw /proc/perfmgr/syslimiter/syslimiter_force_disable 1
   fpw /proc/perfmgr/boost_ctrl/eas_ctrl/perfserv_fg_boost 60
@@ -2229,8 +2127,6 @@ fp_alt(){ # knob pengganti FPSGO + penstabil tambahan (node tidak ada = dilewati
   fpw /sys/kernel/ged/hal/dcs_mode 0
   for _p in /sys/module/*fpsgo*/parameters; do [ -d $_p ] && { fpw $_p/fbt_enable 1; fpw $_p/boost_ta 1; fpw $_p/cfp_onoff 0; fpw $_p/gcc_enable 0; }; done
   for _p in /proc/ppm/policy/*; do case "$_p" in *LIMIT*|*THRO*|*THERM*) [ -e "$_p" ] && fpw "$_p" 0;; esac; done
-  # kernel custom (fpsgo/perfmgr/ppm tidak ada): scan /sys/module/*/parameters untuk knob boost/game/perf yang ada,
-  # lalu tulis nilai "aktif" (1) ke semuanya; node yang tidak ada / tidak bisa ditulis otomatis dilewati fpw.
   for _m in /sys/module/*/parameters; do
     [ -d "$_m" ] || continue
     case "$_m" in *fpsgo*|*ged*|*perfmgr*|*boost*|*perf*|*game*|*sched*) :;; *) continue;; esac
@@ -2244,37 +2140,51 @@ fp_alt(){ # knob pengganti FPSGO + penstabil tambahan (node tidak ada = dilewati
   done; }
 fp_on(){
   FPN=0; mkdir -p $DIR
+  _hard=1; [ "$(curmode)" = perf ] && _hard=0
   for _p in $CPU/policy*; do
     for _g in $_p/*/; do [ -d "${_g%/}" ] || continue
       fpw $_p/$_g/up_rate_limit_us 0; fpw $_p/$_g/down_rate_limit_us 80000
       fpw $_p/$_g/hispeed_load 25; fpw $_p/$_g/rate_limit_us 0
     done
   done
-  fpw /dev/cpuctl/top-app/cpu.uclamp.min 85.00
+  fpw /dev/cpuctl/top-app/cpu.uclamp.min 90.00
   fpw /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive 1
   fpw /dev/cpuctl/foreground/cpu.uclamp.min 40.00
   _fc=$FPN
   if [ -n "$GPU" ]; then
-    fpw $GPU/polling_interval 4; fpw $GPU/simple_ondemand/upthreshold 40; fpw $GPU/simple_ondemand/downdifferential 45
-    # tambahan governor non-simple_ondemand (kalau tersedia)
+    fpw $GPU/polling_interval 2; fpw $GPU/simple_ondemand/upthreshold 35; fpw $GPU/simple_ondemand/downdifferential 50
     [ -e "$GPU/upthreshold" ] && fpw "$GPU/upthreshold" 40
     [ -e "$GPU/downdifferential" ] && fpw "$GPU/downdifferential" 45
-    # lantai clock GPU ~75% dari maksimum
+    if [ "$_hard" = 1 ]; then
     _gf=$(rd $GPU/available_frequencies); _gx=0; for _f in $_gf; do [ "$_f" -gt "$_gx" ] 2>/dev/null && _gx=$_f; done
-    if [ "$_gx" -gt 0 ]; then _gm=$_gx; _lim=$((_gx*75/100)); for _f in $_gf; do [ "$_f" -ge "$_lim" ] && [ "$_f" -lt "$_gm" ] && _gm=$_f; done; fpw $GPU/min_freq $_gm; fi
-    # GED/MediaTek: GPU boost penuh & power policy always_on (bila ada)
+    _gov=$(getcfg OVERRIDE_GPU_MAX); [ -n "$_gov" ] && [ "$_gov" -gt "$_gx" ] 2>/dev/null && _gx=$_gov
+    if [ "$_gx" -gt 0 ]; then _gm=$_gx; _lim=$((_gx*85/100)); for _f in $_gf; do [ "$_f" -ge "$_lim" ] && [ "$_f" -lt "$_gm" ] && _gm=$_f; done
+      [ "$_gm" -lt "$_lim" ] && [ "$_gx" -gt 0 ] && _gm=$_gx
+      [ -n "$_gov" ] && fpw $GPU/max_freq $_gov
+      fpw $GPU/min_freq $_gm; fi
     fpw /sys/kernel/ged/hal/gpu_boost_level 0
     for _g in /sys/kernel/ged/hal/current_freqency /proc/perfmgr/ged/current_freqency; do [ -e "$_g" ] && fpw "$_g" 0; done
     [ -e /sys/class/misc/mali0/device/power_policy ] && { grep -q "^/sys/class/misc/mali0/device/power_policy|" $FPV || echo "/sys/class/misc/mali0/device/power_policy|$(cat /sys/class/misc/mali0/device/power_policy 2>/dev/null)" >> $FPV; echo always_on > /sys/class/misc/mali0/device/power_policy 2>/dev/null; }
+    for _d in /sys/class/devfreq/*/device; do
+      [ -d "$_d" ] || continue
+      fpw "$_d/dvfs_period" 50
+      fpw "$_d/js_scheduling_period" 50
+      fpw "$_d/power/autosuspend_delay_ms" 0
+      [ -e "$_d/power_policy" ] && fpw "$_d/power_policy" always_on
+    done
+    fi
   fi
   _fg=$((FPN-_fc)); _f0=$FPN
-  for _cp in $CPUD/cpu[0-9]*; do for _st in $_cp/cpuidle/state[1-9]*; do fpw $_st/disable 1; done; done
+  [ "$_hard" = 1 ] && for _cp in $CPUD/cpu[0-9]*; do for _st in $_cp/cpuidle/state[1-9]*; do fpw $_st/disable 1; done; done
   _fi=$((FPN-_f0))
   _dv=$(ls -d /sys/class/devfreq/*dvfsrc* 2>/dev/null | head -1)
-  if [ -n "$_dv" ]; then case " $(rd $_dv/available_governors) " in *" performance "*) fpw $_dv/governor performance;; esac; fi
+  if [ "$_hard" = 1 ] && [ -n "$_dv" ]; then case " $(rd $_dv/available_governors) " in *" performance "*) fpw $_dv/governor performance;; esac; fi
+  fpw /proc/sys/vm/watermark_boost_factor 0; fpw /proc/sys/vm/page-cluster 0; fpw /proc/sys/vm/stat_interval 10
+  fpw /proc/sys/kernel/sched_schedstats 0; fpw /proc/sys/kernel/perf_cpu_time_max_percent 5; fpw /proc/sys/kernel/perf_event_max_sample_rate 1000
+  fpw /proc/sys/vm/dirty_writeback_centisecs 3000; fpw /proc/sys/vm/dirty_expire_centisecs 6000
   fpp vendor.perf.framepacing.enable 1   # properti frame pacing HAL perf vendor (aman bila HP tidak punya: diabaikan)
+  [ "$(getprop debug.graphics.game_default_frame_rate.disabled)" = true ] && { fpw /sys/kernel/fpsgo/fstb/fstb_self_ctrl_fps_enable 0; fpw /sys/kernel/fpsgo/fstb/adopt_low_fps 0; }
   fp_alt
-  [ "$(getcfg FP_SF)" = off ] || { fpp debug.sf.disable_backpressure 1; fpp debug.sf.latch_unsignaled 1; }   # FP_SF=off bila layar berkedip/putih
   echo "$FPN|$_fc|$_fg|$_fi" > $DIR/fp.res; : > $DIR/fp_on
   glog "frame pacing aktif (agresif): $FPN parameter"; }
 fp_off(){
@@ -2283,83 +2193,142 @@ fp_off(){
   fi
   if [ -f $FPP ]; then while IFS='|' read -r _n _v; do [ -n "$_n" ] && setprop "$_n" "$_v" 2>/dev/null; done < $FPP; fi
   rm -f $FPV $FPP $DIR/fp_on $DIR/fp.res; }
-fp_want(){ [ "$(getcfg F_framepace)" = on ] && return 0; [ "$(getcfg F_fpsgooff)" = on ] && fpsgo_alt && return 0; [ -f $DIR/ingame ] && [ "$(curmode)" = perf ] && return 0; return 1; }
+fp_want(){ _fg=; read -r _fg < $DIR/ingame 2>/dev/null; case "$(getcfg GPF_$_fg)" in on) return 0;; off) return 1;; esac; [ "$(getcfg F_framepace)" = on ] && return 0; [ "$(getcfg F_fpsgooff)" = on ] && fpsgo_alt && return 0; [ -f $DIR/ingame ] && [ "$(curmode)" = perf ] && return 0; return 1; }
 fp_later(){ sleep 5; [ -f $DIR/ingame ] && fp_want && fp_on; }   # setelah profil game & tweak performa terpasang (mereka menulis governor/tunable juga)
 fp_support(){ _sc=0; _sg=0; _si=0
-  for _p in $CPU/policy*; do for _g in schedutil sugov_ext walt; do [ -e $_p/$_g/up_rate_limit_us ] && _sc=$((_sc+1)); done; done
-  if [ -n "$GPU" ]; then for _n in polling_interval simple_ondemand/upthreshold simple_ondemand/downdifferential; do [ -e $GPU/$_n ] && _sg=$((_sg+1)); done; fi
+  for _p in $CPU/policy*; do for _g in $_p/*/; do
+    for _n in up_rate_limit_us down_rate_limit_us rate_limit_us hispeed_load; do [ -e "${_g}$_n" ] && _sc=$((_sc+1)); done
+  done; done
+  if [ -n "$GPU" ]; then for _n in polling_interval min_freq max_freq governor simple_ondemand/upthreshold simple_ondemand/downdifferential upthreshold downdifferential; do [ -e $GPU/$_n ] && _sg=$((_sg+1)); done; fi
   for _cp in $CPUD/cpu[0-9]*; do for _st in $_cp/cpuidle/state[1-9]*; do [ -e $_st/disable ] && _si=$((_si+1)); done; done
   echo "$_sc|$_sg|$_si"; }
-# ---------- PRIORITAS THREAD GAME ----------
-# Lag saat perang ramai / skill umumnya karena 1-3 thread game (game thread, render thread) kebagian inti LITTLE atau berebut inti.
-# Setiap ~30 dtk: ukur 2 dtk, ambil 3 thread TERSIBUK dari proses game, kunci ke inti tercepat (cluster big) + naikkan prioritasnya.
-# Thread lain dibiarkan bebas (tidak ada pin massal). Dilewati bila HP hanya punya satu cluster atau taskset tidak ada.
-tp_want(){ [ "$(getcfg F_threadpin)" != off ]; }
-big_mask(){ _bf=0; _bc=
+tp_want(){ _tg=; read -r _tg < $DIR/ingame 2>/dev/null; [ "$(gpx "$_tg" GPT F_threadpin on)" != off ]; }
+big_mask(){ _mc=0; _cm=0
+  for _d in /sys/devices/system/cpu/cpu[0-9]*; do read -r _c 2>/dev/null < $_d/cpu_capacity; case $_c in ''|*[!0-9]*) _mc=0; break;; esac; [ "$_c" -gt "$_mc" ] && _mc=$_c; done
+  if [ "$_mc" -gt 0 ]; then   # kapasitas per-CPU tersedia: semua inti >=60% kapasitas tertinggi (sedang+prime, bukan prime saja)
+    for _d in /sys/devices/system/cpu/cpu[0-9]*; do _n=${_d##*cpu}; read -r _c < $_d/cpu_capacity; [ $((_c*100)) -ge $((_mc*60)) ] && _cm=$((_cm | (1 << _n))); done
+    [ "$_cm" -gt 0 ] && { printf '%x' $_cm; return 0; }
+  fi
+  _bf=0; _lo=999999999; _cl=
   for _p in /sys/devices/system/cpu/cpufreq/policy*; do _mf=; _ac=; read -r _mf 2>/dev/null < $_p/cpuinfo_max_freq; read -r _ac 2>/dev/null < $_p/affected_cpus
     case $_mf in ''|*[!0-9]*) continue;; esac
-    [ "$_mf" -gt "$_bf" ] && { _bf=$_mf; _bc=$_ac; }; done
-  _lo=$_bf; for _p in /sys/devices/system/cpu/cpufreq/policy*; do _mf=; read -r _mf 2>/dev/null < $_p/cpuinfo_max_freq; case $_mf in ''|*[!0-9]*) continue;; esac; [ "$_mf" -lt "$_lo" ] && _lo=$_mf; done
+    [ "$_mf" -gt "$_bf" ] && _bf=$_mf; [ "$_mf" -lt "$_lo" ] && _lo=$_mf
+    _cl="$_cl $_mf:$(echo $_ac | tr ' ' ,)"; done
   [ "$_lo" = "$_bf" ] && return 1   # satu cluster: tidak ada gunanya
-  _m=0; for _c in $_bc; do _m=$((_m | (1 << _c))); done; printf '%x' $_m; }
+  _m=0; for _e in $_cl; do [ "${_e%%:*}" -gt "$_lo" ] || continue; for _c in $(echo "${_e#*:}" | tr , ' '); do _m=$((_m | (1 << _c))); done; done   # semua cluster di atas yang terendah (sedang+prime), bukan 2 inti saja
+  printf '%x' $_m; }
 tp_snap(){ awk '{sub(/^.*\) /,""); n=split(FILENAME,a,"/"); print a[n-1], $12+$13}' /proc/$1/task/*/stat 2>/dev/null; }
 tpin(){ _pid=$1; [ -d /proc/$_pid ] || return 0; command -v taskset >/dev/null 2>&1 || return 0
   [ -f $DIR/tpin.lock ] && return 0; : > $DIR/tpin.lock
   _mk=$(big_mask) || { rm -f $DIR/tpin.lock; return 0; }
   tp_snap $_pid > $DIR/tp.a; sleep 2; tp_snap $_pid > $DIR/tp.b
-  _top=$(awk 'NR==FNR{a[$1]=$2;next} ($1 in a){d=$2-a[$1]; if(d>=20) print d, $1}' $DIR/tp.a $DIR/tp.b | sort -rn | head -n 5 | awk '{print $2}')
-  _n=0; for _t in $_top; do taskset -p $_mk $_t >/dev/null 2>&1 && _n=$((_n+1)); renice -n -8 -p $_t >/dev/null 2>&1; done
+  _top=$(awk 'NR==FNR{a[$1]=$2;next} ($1 in a){d=$2-a[$1]; if(d>=20) print d, $1}' $DIR/tp.a $DIR/tp.b | sort -rn | head -n 6 | awk '{print $2}')
+  _n=0; _top2=
+  for _t in $_top; do [ "$_n" -ge 3 ] && break
+    _nm=$(cat /proc/$_pid/task/$_t/comm 2>/dev/null)
+    case $_nm in *[Aa]udio*|*AAudio*|*FMOD*|*[Oo]boe*|*[Mm]ixer*|*[Ss]ound*|*Wwise*|*AK*|*Binder*|*HwBinder*) continue;; esac
+    taskset -p $_mk $_t >/dev/null 2>&1 && { _n=$((_n+1)); _top2="$_top2 $_t"; }
+    renice -n -4 -p $_t >/dev/null 2>&1; done
+  _top=$_top2
   [ "$_n" -gt 0 ] && glog "thread sibuk -> inti besar (mask $_mk): $_top"
   rm -f $DIR/tpin.lock $DIR/tp.a $DIR/tp.b; }
+game_top_am(){ # cadangan: apakah paket $1 masih activity yang sedang di depan (dumpsys). Dipakai hanya saat deteksi cpuctl gagal sesaat.
+  dumpsys activity activities 2>/dev/null | grep -m1 -E 'topResumedActivity|ResumedActivity' | grep -q " $1/"; }
+tune_info(){ # daftar + nilai aktif: CPU governor, I/O scheduler, GPU governor
+  _p=$(ls -d $CPU/policy* 2>/dev/null | head -n 1)
+  echo "TUNE|C|$(rd $_p/scaling_available_governors)|$(rd $_p/scaling_governor)"
+  echo "TUNE|I|$(ios_list)|$(ios_cur)"
+  [ -n "$GPU" ] && echo "TUNE|G|$(rd $GPU/available_governors)|$(rd $GPU/governor)"; return 0; }
+tune_w(){ # <C|I|H> <nilai>
+  case $1 in
+    C) for _q in $CPU/policy*; do case " $(rd $_q/scaling_available_governors) " in *" $2 "*) w $2 $_q/scaling_governor;; esac; done;;
+    I) case " $(ios_list) " in *" $2 "*) for _q in $(ios_nodes); do w $2 $_q; done;; esac;;
+    H) [ -n "$GPU" ] && case " $(rd $GPU/available_governors) " in *" $2 "*) w $2 $GPU/governor;; esac;;
+  esac; }
+tune_cur(){ case $1 in C) rd $(ls -d $CPU/policy* | head -n 1)/scaling_governor;; I) ios_cur;; H) rd $GPU/governor;; esac; }
+gp_tune(){ # <paket> <C|I|H> <nilai|->  : governor/scheduler PER GAME ('-' = ikut mode)
+  case $1 in ''|*[!A-Za-z0-9_.]*) echo "ERR|paket tidak valid"; return 1;; esac
+  case $2 in C|I|H) ;; *) echo "ERR|jenis tidak dikenal"; return 1;; esac
+  case $3 in -) setcfg "T$2_$1" "";; *[!A-Za-z0-9_.-]*|'') echo "ERR|nilai tidak valid"; return 1;; *) setcfg "T$2_$1" "$3";; esac
+  if [ "$(cat $DIR/ingame 2>/dev/null)" = "$1" ]; then tune_leave; tune_enter $1; fi
+  echo OK; }
+tune_enter(){ : > $DIR/tune_prev
+  for _k in C I H; do _v=$(getcfg "T${_k}_$1"); [ -n "$_v" ] || continue
+    echo "$_k $(tune_cur $_k)" >> $DIR/tune_prev; tune_w $_k "$_v"; done; return 0; }
+tune_leave(){ [ -f $DIR/tune_prev ] || return 0
+  while read -r _k _v; do [ -n "$_v" ] && tune_w $_k "$_v"; done < $DIR/tune_prev; rm -f $DIR/tune_prev; return 0; }
+tune_get(){ echo "TG|$(getcfg "TC_$1")|$(getcfg "TI_$1")|$(getcfg "TH_$1")"; }
+gfeat_enter(){ # fitur PER GAME ($1=paket): nilai per game menang atas global; hanya yang aktif untuk game ini yang dinyalakan
+  tune_enter $1
+  _gf=
+  [ "$(gpx $1 GPQ F_touchboost off)" = on ] && { gofeat touchboost on; _gf="$_gf touchboost"; }
+  [ "$(gpx $1 GPW F_wifilatency off)" = on ] && { gofeat wifilatency on; _gf="$_gf wifilatency"; }
+  [ "$(gpx $1 GPN F_netboost off)" = on ] && { gofeat netboost on; _gf="$_gf netboost"; }
+  echo $_gf > $DIR/gfeat_on
+  if [ "$(gpx $1 GPY F_gamefps off)" = on ] && [ ! -f $GFP ]; then gfps_on >/dev/null 2>&1; : > $DIR/gfeat_gfps; fi
+  if [ "$(gpx $1 GPS F_fpsgooff off)" = on ] && [ "$(getcfg F_fpsgooff)" != on ] && ! fpsgo_alt; then
+    fpsgo_set on && { fpsgo_x on; fpsgo_seal on; : > $DIR/gfeat_fpsgo; }
+  fi
+}
+gfeat_leave(){ tune_leave; for _f in $(cat $DIR/gfeat_on 2>/dev/null); do gofeat $_f off; done; rm -f $DIR/gfeat_on
+  [ -f $DIR/gfeat_gfps ] && { gfps_off >/dev/null 2>&1; rm -f $DIR/gfeat_gfps; }
+  [ -f $DIR/gfeat_fpsgo ] && { fpsgo_seal off; fpsgo_x off; fpsgo_set off; rm -f $DIR/gfeat_fpsgo; }
+  return 0
+}
 game_wd(){
   echo $$ > $DIR/game.pid; ing=0; dset=0; away=0; lastg=; gpid=
-  gp_leave; gth_off; gcam_off; gcall_off; fp_off; rm -f $DIR/ingame   # sisa profil/thermal/kamera/teleponi dari pemantau sebelumnya dipulihkan dulu
-  glog "pemantau mulai"
-  [ "$(getcfg F_preload)" = on ] && ( sleep 30; for p in $(cat $DIR/games.txt 2>/dev/null); do preload $p; done ) &
+  gp_leave; gfeat_leave; gth_off; gcam_off; gcall_off; fp_off; rm -f $DIR/ingame   # sisa profil/thermal/kamera/teleponi dari pemantau sebelumnya dipulihkan dulu
+  [ -s $DIR/games.txt ] || { games_catalog > $DIR/c.gcat; pm list packages -3 2>/dev/null | sed 's/package://' | grep -Fx -f $DIR/c.gcat > $DIR/games.txt; }
+  glog "pemantau mulai (game: $(grep -c . $DIR/games.txt 2>/dev/null || echo 0))"
+  ( sleep 30; for p in $(cat $DIR/games.txt 2>/dev/null); do [ "$(gpx $p GPP F_preload off)" = on ] && preload $p; done ) </dev/null >/dev/null 2>&1 &
   while :; do
     if [ "$ing" = 1 ] && [ -n "$gpid" ] && pid_top $gpid; then cur=$lastg   # jalur cepat: game yang sama masih di depan -> nol fork
     else
       set -- $(game_fgp); cur=$1; gpid=$2
     fi
+    if [ "$ing" = 1 ] && [ -z "$cur" ] && [ -n "$lastpid" ] && kill -0 $lastpid 2>/dev/null && game_top_am "$lastg"; then cur=$lastg; gpid=$lastpid; away=0; fi
     cfgv F_fpsgooff; [ "$CV" = on ] && fpsgo_keep
     if [ "$ing" = 1 ] && [ -n "$gpid" ]; then tpn=$((${tpn:-0}+1)); if [ "$tpn" -ge 10 ] && tp_want; then tpn=0; ( tpin $gpid ) </dev/null >/dev/null 2>&1 & fi; fi
     fpn=$((${fpn:-0}+1)); [ $((fpn % 10)) = 0 ] && [ "$ing" = 1 ] && [ -f $DIR/fp_on ] && ( fp_on ) >/dev/null 2>&1 &   # ROM/kernel sering menimpa balik: tegaskan lagi tiap ~30 dtk
-    if [ "$ing" = 1 ] && [ -n "$cur" ] && [ "$cur" = "$lastg" ] && [ -n "$gpid" ] && [ -n "$lastpid" ] && [ "$gpid" != "$lastpid" ]; then
-      # game mati lalu dibuka ulang (pid baru) sebelum 15 dtk: dulu dianggap 'masih di dalam game' sehingga mode Performa TIDAK dipasang lagi
+    if [ "$ing" = 1 ] && [ -n "$cur" ] && [ "$cur" = "$lastg" ] && [ -n "$gpid" ] && [ -n "$lastpid" ] && [ "$gpid" != "$lastpid" ] && ! kill -0 $lastpid 2>/dev/null; then
       en=$(date +%s); [ $((en-${et:-0})) -lt 75 ] && { crash=$((${crash:-0}+1)); glog "game berhenti mendadak ($crash)"; [ $crash -ge 2 ] && { gfx_safe; crash=0; }; }
-      gp_leave; gth_off; fp_off; rm -f $DIR/ingame; ing=0; glog "game dibuka ulang"
+      gp_leave; gfeat_leave; fl_off; gth_off; fp_off; rm -f $DIR/ingame; ing=0; glog "game dibuka ulang"
     fi
     if [ -n "$cur" ]; then
-      away=0
+      away=0; [ "$ing" = 1 ] && [ "$cur" = "$lastg" ] && [ -n "$lastpid" ] && kill -0 $lastpid 2>/dev/null && gpid=$lastpid
       if [ "$ing" = 0 ]; then
         ing=1; echo "$cur" > $DIR/ingame   # isi = paket game (dipakai notifikasi status)
         et=$(date +%s); lastg=$cur; lastpid=$gpid; tpn=6   # pin thread sibuk pertama ~12 dtk setelah masuk (setelah game selesai memuat)
         glog "masuk $cur"; [ -s $AAP ] && tex_cur $cur
-        [ "$(getcfg F_gamethermal)" = on ] && gth_on
-        if [ "$(getcfg F_gamednd)" = on ]; then cmd notification set_dnd priority; dset=1; fi
-        # Tindakan berat DITUNDA 8 dtk: saat game baru dibuka ia sedang memuat aset; ganti mode/Hz/kill/IO di detik pertama bisa membuatnya mati ('mental').
+        [ "$(gpx $cur GPJ F_fastload off)" = on ] && fl_on $cur $gpid </dev/null >/dev/null 2>&1 &
+        gfeat_enter $cur
+        [ "$(gpx $cur GPE F_gamethermal off)" = on ] && gth_on
+        [ "$(gpx $cur GPK F_gamecam off)" = on ] && gcam_on </dev/null >/dev/null 2>&1
+        [ "$(gpx $cur GPL F_gamecall off)" = on ] && gcall_on </dev/null >/dev/null 2>&1
+        if [ "$(gpx $cur GPD F_gamednd off)" = on ]; then cmd notification set_dnd priority; dset=1; fi
         ( sleep 8; [ -f $DIR/ingame ] || exit 0
-          _t=0; while [ "$(game_fg)" != "$cur" ]; do   # deteksi di depan bisa sesaat gagal (shade/dialog): coba lagi sampai 4x sebelum menyerah
-            _t=$((_t+1)); [ $_t -ge 4 ] && { glog "profil game dilewati: $cur tidak terbaca di depan"; exit 0; }
+          _t=0; while [ "$(game_fg)" != "$cur" ] && ! game_top_am "$cur"; do   # deteksi di depan bisa sesaat gagal (shade/dialog): coba lagi sampai 4x sebelum menyerah
+            _t=$((_t+1)); [ $_t -ge 10 ] && { glog "profil game dilewati: $cur tidak terbaca di depan"; exit 0; }
             sleep 3; [ -f $DIR/ingame ] || exit 0; done
           [ -f $PXV2 ] && perf_x_game
-          [ "$(getcfg F_gameprofile)" = on ] && gp_enter $cur
+          { [ "$(getcfg F_gameprofile)" = on ] || [ -n "$(getcfg GPM_$cur)$(getcfg GPH_$cur)" ]; } && gp_enter $cur
           fp_want && fp_on
           rec_want && bgx rec_run "$cur"
-          [ "$(getcfg F_gameclean)" = on ] && { sleep 15; [ "$(game_fg)" = "$cur" ] && gclean $cur; }
+          [ "$(gpx $cur GPC F_gameclean off)" = on ] && { sleep 15; [ "$(game_fg)" = "$cur" ] && gclean $cur; }
         ) </dev/null >/dev/null 2>&1 &
       elif [ "$cur" != "$lastg" ]; then   # pindah langsung ke game lain di daftar: terapkan profil game barunya
         lastg=$cur; echo "$cur" > $DIR/ingame; [ -s $AAP ] && tex_cur $cur
+        gfeat_leave; gfeat_enter $cur; fl_off; [ "$(gpx $cur GPJ F_fastload off)" = on ] && fl_on $cur $gpid </dev/null >/dev/null 2>&1 &
         rec_want && ( sleep 8; bgx rec_run "$cur" ) </dev/null >/dev/null 2>&1 &
-        if [ "$(getcfg F_gameprofile)" = on ]; then gp_leave; gp_enter $cur; fi
+        if [ "$(getcfg F_gameprofile)" = on ] || [ -n "$(getcfg GPM_$cur)$(getcfg GPH_$cur)" ]; then gp_leave; gp_enter $cur; fi
         fp_want && fp_later &
       fi
     elif [ "$ing" = 1 ]; then
       away=$((away+1))
-      if [ $away -ge 5 ]; then   # keluar game bila 5x cek berturut-turut (~15 dtk) (anti-flicker shade/dialog/pemuatan)
-        ing=0; rm -f $DIR/ingame; gp_leave; gth_off; gcam_off; gcall_off; fp_off; glog "keluar ${lastg}"
-        [ "$(getcfg F_preload)" = on ] && ( sleep 20; preload $lastg ) </dev/null >/dev/null 2>&1 &   # panaskan cache untuk pembukaan berikutnya, saat RAM lega (bukan saat game dimuat)
-        # penjaga render: game mati (bukan sekadar pindah app) dalam ~60 dtk setelah dibuka, 2x berturut-turut -> kembalikan setelan render bawaan
+      if [ $away -ge 8 ]; then   # keluar game bila 8x cek berturut-turut (~24 dtk) (anti-flicker shade/dialog/pemuatan)
+        ing=0; rm -f $DIR/ingame; fl_off; gfeat_leave; gp_leave; gth_off; gcam_off; gcall_off; fp_off; glog "keluar ${lastg}"
+        [ -f $DIR/nb_game ] && { rm -f $DIR/nb_game; nb_off >/dev/null 2>&1; }
+        [ "$(gpx $lastg GPP F_preload off)" = on ] && ( sleep 20; preload $lastg ) </dev/null >/dev/null 2>&1 &   # panaskan cache untuk pembukaan berikutnya, saat RAM lega (bukan saat game dimuat)
         if [ -n "$gpid" ] && ! kill -0 $gpid 2>/dev/null; then
           en=$(date +%s); if [ $((en-${et:-0})) -lt 75 ]; then crash=$((${crash:-0}+1)); glog "game berhenti mendadak ($crash)"; [ $crash -ge 2 ] && { gfx_safe; crash=0; }; else crash=0; fi
         fi
@@ -2370,32 +2339,26 @@ game_wd(){
   done
 }
 game_sync(){
-  on=0; for f in preload gamednd gameprofile gameclean gamebypass gamethermal fpsgooff framepace gamecam gamecall; do [ "$(getcfg F_$f)" = on ] && on=1; done
+  [ -s $DIR/games.txt ] || { games_catalog > $DIR/c.gcat; pm list packages -3 2>/dev/null | sed 's/package://' | grep -Fx -f $DIR/c.gcat > $DIR/games.txt; }
+  on=0; for f in preload gamednd gameprofile gameclean gamebypass gamethermal fpsgooff framepace gamecam gamecall; do [ "$(getcfg F_$f)" = on ] && on=1; done; gp_any && on=1
   alive=0; [ -f $DIR/game.pid ] && kill -0 $(cat $DIR/game.pid) 2>/dev/null && alive=1
   tp_want && on=1; rec_want && on=1
   if [ $on = 1 ] && [ $alive = 0 ]; then bg game_wd_sup
-  elif [ $on = 0 ] && [ $alive = 1 ]; then kill $(cat $DIR/game.pid); rm -f $DIR/game.pid; gp_leave; gth_off; gcam_off; gcall_off; fp_off; fi
+  elif [ $on = 0 ] && [ $alive = 1 ]; then kill $(cat $DIR/game.pid); rm -f $DIR/game.pid; gfeat_leave; gp_leave; gth_off; gcam_off; gcall_off; fp_off; fi
 }
-# game_wd_sup: supervisor — restart pemantau game bila mati tak terduga (crash shell/kill), supaya fitur otomatis tidak ikut mati.
 game_wd_sup(){
   while :; do
     _p=$([ -f $DIR/game.pid ] && cat $DIR/game.pid 2>/dev/null)
     if [ -n "$_p" ] && kill -0 $_p 2>/dev/null; then sleep 6; continue; fi
-    # cek masih perlu pemantau: ada fitur game yang ON
-    _on=0; for f in preload gamednd gameprofile gameclean gamebypass gamethermal fpsgooff framepace; do [ "$(getcfg F_$f)" = on ] && _on=1; done
+    _on=0; for f in preload gamednd gameprofile gameclean gamebypass gamethermal fpsgooff framepace gamecam gamecall; do [ "$(getcfg F_$f)" = on ] && _on=1; done; gp_any && _on=1
     tp_want && _on=1; rec_want && _on=1
     [ "$_on" = 1 ] || return 0
     bg game_wd; sleep 6
   done
 }
-# ---------- GRAFIS PER GAME: resolusi, driver (Game Driver), API (ANGLE) ----------
-# Referensi perilaku: CMD-Tweaks "Resolution Scale" & "Renderer/Angle" (t.me/HoyoSlave) - kode ditulis ulang,
-# dan dibatasi hanya ke game di daftar Comatoze (bukan ke semua aplikasi seperti pada sumber referensi).
-# game_driver_opt_in/out_apps & angle_gl_driver_selection_* adalah Settings.Global bawaan Android (AOSP GameManager/ANGLE),
-# bukan API privat buatan kami.
 gfx_scale_one(){ # pkg percent -- terapkan downscale ke 1 app
   p=$1; v=$2
-  if [ $v -ge 100 ]; then cmd game reset $p >/dev/null 2>&1
+  if [ $v -ge 100 ]; then cmd game reset $p >/dev/null 2>&1; cmd device_config delete game_overlay $p >/dev/null 2>&1
   else sc=$(awk -v v=$v 'BEGIN{printf "%.2f", v/100}')
     cmd device_config put game_overlay $p "mode=2" >/dev/null 2>&1
     cmd game set --mode 2 --downscale $sc $p >/dev/null 2>&1 || cmd game downscale $sc $p >/dev/null 2>&1
@@ -2424,8 +2387,6 @@ gfx_scale_reset(){ # pkg -- hapus override khusus app itu, balik pakai default g
   gfx_scale_one "$pkg" "$s"
   echo OK
 }
-# Segarkan UI (bukan reboot): setelah ganti renderer/driver/ANGLE, game di daftar dihentikan paksa dan SystemUI dimuat ulang
-# supaya pengaturan grafis terpasang bersih. Ditunda 3 dtk; ketukan beruntun hanya memicu satu kali restart. Selalu otomatis (tanpa menu).
 ui_restart(){
   read _t < /proc/sys/kernel/random/uuid 2>/dev/null || _t=$$.$(date +%s%N); echo "$_t" > $DIR/uirst
   ( sleep 3; [ "$(cat $DIR/uirst 2>/dev/null)" = "$_t" ] || exit 0; rm -f $DIR/uirst
@@ -2466,7 +2427,6 @@ gfx_apply_all(){ # terapkan ulang pengaturan grafis (scale per-app/default, driv
   a=$(getcfg GFX_ANGLE); [ -n "$a" ] && [ "$a" != default ] && gfx_angle $a >/dev/null
 }
 
-# ---------- MANUAL ----------
 cpu_gov(){ # policyN|all gov
   for p in $CPU/policy*; do
     [ "$1" = "all" ] || [ "$(basename $p)" = "$1" ] || continue
@@ -2481,13 +2441,6 @@ cpu_freq(){ # policyN min max
 gpu_gov(){ [ -n "$GPU" ] && w $1 $GPU/governor; markcustom gpu_gov "gpu_gov $1"; }
 gpu_freq(){ [ -n "$GPU" ] && range $GPU/min_freq $GPU/max_freq $1 $2; markcustom gpu_freq "gpu_freq $1 $2"; }
 
-# ---------- DPI ----------
-# Nilai yang dipakai di WebUI BUKAN raw density (`wm density`), tapi "lebar terkecil" (smallest width, dp) —
-# yaitu angka yang sama persis dengan field "Lebar terkecil" di Opsi Developer > Drawing. Keduanya memang
-# berbanding terbalik secara matematis (lebarDp = lebarPxTerkecil * 160 / density), jadi kita hitung density
-# yang dibutuhkan dari nilai dp yang diinput user, baru panggil `wm density`. Ini juga yang membuat arahnya
-# sesuai permintaan: makin TINGGI angka -> density turun -> elemen UI makin KECIL/rapat ("licin", lebih banyak
-# muat di layar). Makin RENDAH angka -> density naik -> elemen UI makin BESAR ("keset").
 dpi_phys_density(){ # (cache per-boot: density fisik tidak berubah; wm lambat)
   if [ -s $DIR/c.pdens ]; then cat $DIR/c.pdens; return; fi
   v=$(dpi_phys_density_r); case "$v" in ''|0|*[!0-9]*) ;; *) echo "$v" > $DIR/c.pdens;; esac; echo "$v"
@@ -2550,10 +2503,6 @@ dpi_set(){ # $1 = lebar terkecil (dp) yang diinginkan user, valid: 300-1100
 }
 dpi_reset(){ wm density reset >/dev/null 2>&1; dpi_info; }
 
-# ---------- PENDINGINAN (Cooling) ----------
-# Turunkan CPU/GPU ke frekuensi & governor paling rendah + refresh rate paling rendah selama 120 detik, lalu
-# kembalikan otomatis ke mode semula (mode_restore, sama seperti dipakai boot()). Dijalankan di background (bg)
-# supaya WebUI tidak menunggu 2 menit; progres dibaca lewat COOL.end di status().
 COOL=$DIR/cool
 cool_apply(){
   for p in $CPU/policy*; do
@@ -2588,12 +2537,6 @@ cool_status(){ # COOL|detik_tersisa (0 = tidak berjalan)
   else echo "COOL|0"; fi
 }
 
-# ---------- BERSIHKAN RAM (kill semua aplikasi pihak ketiga) ----------
-# `am force-stop` menghentikan seluruh proses & service aplikasi, TAPI tidak otomatis menghapus kartunya dari
-# daftar Recents (task record-nya tetap ada walau prosesnya sudah mati) -> makanya sebelumnya "kelihatan" tidak
-# bekerja meski proses sudah ditutup. Di sini kita tambahkan langkah kedua: cari taskId tiap aplikasi lewat
-# dumpsys activity recents lalu hapus task-nya satu per satu (am task remove / am stack remove sebagai fallback),
-# supaya recents benar-benar bersih, bukan cuma prosesnya yang mati.
 recent_tasks(){ # cetak "<taskId> <package>" per baris, dari daftar Recents saat ini
   dumpsys activity recents 2>/dev/null | grep -E '\* Recent|TaskRecord' | while IFS= read -r ln; do
     tid=$(echo "$ln" | sed -n 's/.*#\([0-9][0-9]*\).*/\1/p')
@@ -2621,16 +2564,10 @@ killall_apps(){
   echo "KILLED|$n"
 }
 
-# ---------- SPOOF: validasi nilai ----------
 spoof_valid(){ # hanya huruf, angka, spasi, titik, underscore, plus, minus; maks 40 karakter
   [ -n "$1" ] && [ ${#1} -le 40 ] && [ -z "$(printf %s "$1" | tr -d 'A-Za-z0-9 ._+-')" ]
 }
 
-# ---------- SPOOF PER-APP (butuh modul Zygisk: zygisk/<abi>.so di folder modul ini) ----------
-# Daftar disimpan di $DIR/spoof_apps, satu baris: paket|key|manufacturer|model|on|full
-#   on   = 1 aktif / 0 dimatikan sementara (preset tetap tersimpan)
-#   full = 1 ikut ganti Build.BRAND/DEVICE/PRODUCT (mode lengkap), 0 hanya MANUFACTURER & MODEL
-# Dibaca oleh companion Zygisk (root) tiap ada proses aplikasi baru. Baris format lama (4 kolom) tetap valid.
 SPA=$DIR/spoof_apps
 spoofapp_pkg_ok(){ case "$1" in ''|*[!A-Za-z0-9._]*) return 1;; esac; return 0; }
 spoofapp_add(){ # paket key manufacturer model [full] [hardware board soc_manufacturer soc_model]   ('-' = kosong)
@@ -2678,13 +2615,6 @@ spoofapp_test(){ # tampilkan log spoof terakhir untuk paket (dicatat modul Zygis
   echo "LOG|$(echo "$l" | awk '{print $1" "substr($2,1,8)}')|${l#*ComatozeZ: }"
 }
 
-# ---------- GAYA TEKSTUR ANGLE (per-app) ----------
-# Memaksa ANGLE untuk app terpilih lalu menambahkan "feature override" ANGLE (debug.angle.feature_overrides_enabled) -> kualitas tekstur
-# per game: level 1-4 (LOD offset) dengan gaya Blur (halus) atau Pixel (nearest filtering). Pakai setelan Android yang SAMA dengan gfx_angle di atas, jadi semua penulisan daftar
-# angle_gl_driver_selection_* lewat angle_compose: entri lain (milik gfx_angle / buatan pengguna) tetap dipertahankan,
-# entri milik fitur ini ditambah/diperbarui, dan daftar paket & nilai selalu sama panjang.
-# Catatan: debug.angle.feature_overrides_enabled itu properti GLOBAL (satu gaya untuk semua app ber-ANGLE) dan hilang saat reboot,
-# jadi diterapkan ulang oleh boot(). Nilai aslinya dicatat ($AAO) dan dipulihkan saat daftar kosong.
 AAP=$DIR/angle_apps
 AAO=$DIR/angle_prop.orig
 angle_pkg_ok(){ case "$1" in ''|*[!A-Za-z0-9._]*) return 1;; esac; return 0; }
@@ -2700,10 +2630,10 @@ angle_ok_r(){ # ANGLE terdeteksi di perangkat? (hanya informasi; bila tidak ada,
   done
   return 1
 }
-# Kualitas tekstur per game: TEX_<paket>="level|gaya" (level 1-4, gaya blur|pixel). Kosong = tidak diubah.
 tex_feat(){ v=$(getcfg "TEX_$1"); [ -n "$v" ] || return 1
   l=${v%%|*}; st=${v#*|}; case $l in 1|2|3|4) ;; *) l=4;; esac
   f=forceTextureLodOffset$l; [ "$st" = pixel ] && f=forceNearestFiltering:forceNearestMipFiltering:$f   # nama resmi FeaturesVk ANGLE
+  [ "$st" = blok ] && f=forceNearestFiltering:forceNearestMipFiltering:forceTextureLodOffset4   # Blok (ala Minecraft): texel kotak besar tanpa penghalusan, selalu offset LOD maksimum
   echo $f; }
 tex_forget(){ grep -v "^TEX_$1=" $CFG > $CFG.t 2>/dev/null; mv -f $CFG.t $CFG; grep -v "^TEXA_$1=" $CFG > $CFG.t 2>/dev/null; mv -f $CFG.t $CFG; }
 ANL=$DIR/angle_last.txt   # catatan penggabungan terakhir (untuk diagnosa)
@@ -2762,19 +2692,37 @@ tex_verify(){ # cek hasil nyata: daftar ANGLE sistem memuat paket & properti ove
   case "$_p" in *",$1,"*) ;; *) echo "ERR|sistem menolak daftar ANGLE (angle_gl_driver_selection_pkgs kosong)$(angle_ok_r || echo '; ANGLE tidak terdeteksi di HP ini')"; return 1;; esac
   [ "$_g" = "$_w" ] || { echo "ERR|properti override tidak menempel (baca: ${_g:-kosong}) - ROM memblokir setprop debug.angle"; return 1; }
   echo OK; }
-tex(){ # set <paket> <1-4> <blur|pixel> | off <paket> | cur <paket>
+tex_diag(){ # apa ANGLE benar-benar dimuat game? (tanpa ANGLE, filter tekstur tidak berpengaruh)
+  echo "angle_gl_driver_selection_pkgs=$(sget global angle_gl_driver_selection_pkgs)"
+  echo "angle_gl_driver_selection_values=$(sget global angle_gl_driver_selection_values)"
+  echo "debug.angle.feature_overrides_enabled=$(getprop debug.angle.feature_overrides_enabled)"
+  echo "ro.gfx.angle.supported=$(getprop ro.gfx.angle.supported) | angle_ok=$(angle_ok_r && echo ya || echo tidak)"
+  for _q in $(cat $AAP 2>/dev/null); do _pid=$(pidof $_q 2>/dev/null | cut -d' ' -f1)
+    echo "[$_q] TEX=$(getcfg TEX_$_q) fitur=$(tex_feat $_q) skala=$(getcfg GFXS_$_q)"
+    if [ -n "$_pid" ]; then
+      _m=$(cat /proc/$_pid/maps 2>/dev/null)
+      echo "   pid=$_pid ANGLE_dimuat=$(echo "$_m" | grep -c 'angle') GLES_mali=$(echo "$_m" | grep -c 'libGLES_mali') vulkan=$(echo "$_m" | grep -c 'libvulkan')"
+    else echo "   (game tidak berjalan)"; fi
+  done; }
+tex(){ # set <paket> <1-4> <blur|pixel|blok> | off <paket> | cur <paket>
   case $1 in
     set) angle_pkg_ok "$2" || { echo "ERR|nama paket tidak valid"; return 1; }
          case $3 in 1|2|3|4) ;; *) echo "ERR|level 1-4"; return 1;; esac
-         case $4 in blur|pixel) ;; *) echo "ERR|gaya blur atau pixel"; return 1;; esac
+         case $4 in blur|pixel|blok) ;; *) echo "ERR|gaya blur, pixel atau blok"; return 1;; esac
          new=0; [ -f $AAP ] || : > $AAP
          if ! grep -qx "$2" $AAP; then new=1; setcfg "TEXA_$2" 1; echo "$2" >> $AAP; fi
          setcfg "TEX_$2" "$3|$4"; echo "$2" > $DIR/tex_cur
+         case $4 in blur) sv=$(echo "100 85 68 52" | cut -d' ' -f$3); setcfg "TEXS_$2" 1; gfx_scale "$2" "$sv" >/dev/null 2>&1;;
+           *) if [ "$(getcfg "TEXS_$2")" = 1 ]; then gfx_scale "$2" 100 >/dev/null 2>&1; grep -v "^TEXS_$2=" $CFG > $CFG.t 2>/dev/null; mv -f $CFG.t $CFG; fi;; esac
+         [ "$(getcfg "TEX_$2")" = "$3|$4" ] || setcfg "TEX_$2" "$3|$4"
          [ $new = 1 ] && angle_compose; angle_prop_apply; am force-stop "$2" >/dev/null 2>&1
          [ $new = 1 ] && ui_restart
+         [ "$(getcfg "TEX_$2")" = "$3|$4" ] || setcfg "TEX_$2" "$3|$4"
          tex_verify "$2";;
+    show) tex_status;;
     off) angle_pkg_ok "$2" || { echo "ERR|nama paket tidak valid"; return 1; }
          auto=$(getcfg "TEXA_$2"); tex_forget "$2"
+         [ "$(getcfg "TEXS_$2")" = 1 ] && { gfx_scale "$2" 100 >/dev/null 2>&1; grep -v "^TEXS_$2=" $CFG > $CFG.t 2>/dev/null; mv -f $CFG.t $CFG; }
          if [ "$auto" = 1 ]; then angle_app del "$2" >/dev/null; ui_restart; else angle_prop_apply; am force-stop "$2" >/dev/null 2>&1; fi
          echo OK;;
     cur) angle_pkg_ok "$2" && tex_cur "$2"; echo OK;;
@@ -2804,42 +2752,41 @@ angle_boot(){ # properti hilang tiap reboot -> terapkan ulang; daftar settings d
   return 0
 }
 
-# ---------- PERAWATAN: cache & trim, warna layar, overhead debug ----------
-# Cache : `cmd package trim-caches` (API resmi PackageManager) -> hanya cache; data dan login tidak disentuh.
-# Trim  : fstrim di latar (tidak memblokir WebUI).
-# Warna : transaksi debug SurfaceFlinger 1022 (saturasi) dan 1015 (matriks warna RGB). Disimpan di config (COL_*), diterapkan ulang saat boot;
-#         bisa tertimpa Night Light/mode warna bawaan ROM. Batas aman: saturasi 50-200%, RGB 50-100%.
-# Debug : mematikan statistik debug yang berjalan terus (looper stats, binder calls stats); dinyalakan lagi bila fitur dimatikan.
 free_kb(){ set -- $(df -k /data 2>/dev/null | tail -1); if [ $# -ge 6 ]; then echo $4; else echo $3; fi; }
 cache_clean(){ b=$(free_kb); cmd package trim-caches 9999G >/dev/null 2>&1; sync; a=$(free_kb); echo "OK|$(( ${a:-0} - ${b:-0} ))"; }
 trim_run(){ ( for m in /data /cache /metadata; do [ -d $m ] && fstrim $m >/dev/null 2>&1; done ) >/dev/null 2>&1 & echo OK; }
 pct_ok(){ case "$1" in ''|*[!0-9]*) return 1;; esac; [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
 pf(){ printf '%d.%02d' $(( $1 / 100 )) $(( $1 % 100 )); }   # 125 -> 1.25
 color_apply(){
-  s=$(getcfg COL_SAT); r=$(getcfg COL_R); g=$(getcfg COL_G); b=$(getcfg COL_B)
-  s=${s:-100}; r=${r:-100}; g=${g:-100}; b=${b:-100}
+  s=$(getcfg COL_SAT); r=$(getcfg COL_R); g=$(getcfg COL_G); b=$(getcfg COL_B); c=$(getcfg COL_CON); l=$(getcfg COL_BRI); w=$(getcfg COL_WRM)
+  s=${s:-100}; r=${r:-100}; g=${g:-100}; b=${b:-100}; c=${c:-100}; l=${l:-100}; w=${w:-0}
   service call SurfaceFlinger 1022 f $(pf $s) >/dev/null 2>&1
-  if [ "$r$g$b" = 100100100 ]; then service call SurfaceFlinger 1015 i32 0 >/dev/null 2>&1
-  else service call SurfaceFlinger 1015 i32 1 f $(pf $r) f 0 f 0 f 0 f 0 f $(pf $g) f 0 f 0 f 0 f 0 f $(pf $b) f 0 f 0 f 0 f 0 f 1 >/dev/null 2>&1; fi
+  if [ "$r$g$b$c$l$w" = 1001001001001000 ]; then service call SurfaceFlinger 1015 i32 0 >/dev/null 2>&1
+  else   # matriks: skala = gain kanal x kecerahan x kontras (+ suhu: merah naik/biru turun), geser = 0.5(1-kontras)
+    set -- $(awk -v r=$r -v g=$g -v b=$b -v c=$c -v l=$l -v w=$w 'BEGIN{k=c/100; o=0.5*(1-k); printf "%.3f %.3f %.3f %.3f", r/100*l/100*k*(1+w/250), g/100*l/100*k, b/100*l/100*k*(1-w/250), o}')
+    service call SurfaceFlinger 1015 i32 1 f $1 f 0 f 0 f 0 f 0 f $2 f 0 f 0 f 0 f 0 f $3 f 0 f $4 f $4 f $4 f 1 >/dev/null 2>&1; fi
 }
-color_set(){ # saturasi% r% g% b%
-  pct_ok "$1" 50 200 && pct_ok "$2" 50 100 && pct_ok "$3" 50 100 && pct_ok "$4" 50 100 || { echo "ERR|nilai di luar batas"; return 1; }
-  setcfg COL_SAT $1; setcfg COL_R $2; setcfg COL_G $3; setcfg COL_B $4; color_apply; echo OK
+color_set(){ # sat% r% g% b% [kontras% kecerahan% suhu]
+  pct_ok "$1" 0 250 && pct_ok "$2" 30 100 && pct_ok "$3" 30 100 && pct_ok "$4" 30 100 || { echo "ERR|nilai di luar batas"; return 1; }
+  _c=${5:-100}; _l=${6:-100}; _w=${7:-0}
+  pct_ok "$_c" 50 150 && pct_ok "$_l" 50 120 || { echo "ERR|nilai di luar batas"; return 1; }
+  case $_w in -[0-9]*|[0-9]*) ;; *) echo "ERR|suhu tidak valid"; return 1;; esac; [ "$_w" -ge -50 ] && [ "$_w" -le 50 ] || { echo "ERR|suhu -50..50"; return 1; }
+  setcfg COL_SAT $1; setcfg COL_R $2; setcfg COL_G $3; setcfg COL_B $4; setcfg COL_CON $_c; setcfg COL_BRI $_l; setcfg COL_WRM $_w; color_apply; echo OK
 }
-color_reset(){ for k in COL_SAT COL_R COL_G COL_B; do grep -v "^$k=" $CFG > $CFG.t; mv $CFG.t $CFG; done; color_apply; echo OK; }
-color_boot(){ [ -n "$(getcfg COL_SAT)$(getcfg COL_R)$(getcfg COL_G)$(getcfg COL_B)" ] && color_apply; return 0; }
+color_reset(){ for k in COL_SAT COL_R COL_G COL_B COL_CON COL_BRI COL_WRM; do grep -v "^$k=" $CFG > $CFG.t; mv $CFG.t $CFG; done; color_apply; echo OK; }
+color_boot(){ [ -n "$(getcfg COL_SAT)$(getcfg COL_R)$(getcfg COL_G)$(getcfg COL_B)$(getcfg COL_CON)$(getcfg COL_BRI)$(getcfg COL_WRM)" ] && color_apply; return 0; }
 dbg_off(){ cmd looper_stats disable >/dev/null 2>&1; dumpsys binder_calls_stats --disable >/dev/null 2>&1; dumpsys binder_calls_stats --disable-detailed-tracking >/dev/null 2>&1; atrace --async_stop >/dev/null 2>&1
-  # brutal: hentikan tracing kernel + perfetto (traced) yang jalan di latar
-  for _t in /sys/kernel/tracing/tracing_on /sys/kernel/debug/tracing/tracing_on; do [ -w $_t ] && echo 0 > $_t 2>/dev/null; done
+  for _t in /sys/kernel/tracing/tracing_on /sys/kernel/debug/tracing/tracing_on /sys/kernel/tracing/buffer_size_kb /sys/kernel/debug/tracing/buffer_size_kb; do [ -w $_t ] && echo 0 > $_t 2>/dev/null; done
   setprop debug.atrace.tags.enableflags 0 >/dev/null 2>&1
+  setprop log.tag.I 2 >/dev/null 2>&1
+  setprop persist.sys.spc.enabled 0 >/dev/null 2>&1
   mkdir -p $DIR; : > $DIR/dbg.off
-  stop traced_probes >/dev/null 2>&1; stop traced >/dev/null 2>&1
+  for _s in traced traced_probes perfetto; do stop $_s >/dev/null 2>&1; done
   return 0; }
 dbg_on(){ cmd looper_stats enable >/dev/null 2>&1; dumpsys binder_calls_stats --enable >/dev/null 2>&1
-  if [ -f $DIR/dbg.off ]; then start traced >/dev/null 2>&1; start traced_probes >/dev/null 2>&1; rm -f $DIR/dbg.off; fi
+  if [ -f $DIR/dbg.off ]; then start traced >/dev/null 2>&1; start traced_probes >/dev/null 2>&1; start perfetto >/dev/null 2>&1; rm -f $DIR/dbg.off; fi
   return 0; }
 
-# ---------- STATUS (dibaca WebUI) ----------
 cl(){ # baris status yang tetap selama HP hidup: hitung sekali, simpan sampai reboot (cache c.* dibuang saat boot); hasil kosong tidak disimpan
   k=$1; shift; f=$DIR/c.s.$k
   if [ ! -s $f ]; then "$@" > $f.t 2>/dev/null; if [ -s $f.t ]; then mv -f $f.t $f; else cat $f.t; rm -f $f.t; return; fi; fi
@@ -2847,8 +2794,6 @@ cl(){ # baris status yang tetap selama HP hidup: hitung sekali, simpan sampai re
 }
 dev_line(){ echo "DEV|$(getprop ro.product.brand)|$(getprop ro.product.model)|$(soc)|$(uname -r)|$(getprop ro.build.version.release)|$(gpu_type)"; }
 chipz_line(){ echo "CHIPZ|$(grep -qa SOC_MODEL $MODD/zygisk/arm64-v8a.so 2>/dev/null && echo yes || echo no)"; }
-# ---------- STATUS untuk notifikasi (aplikasi Comatoze membaca aliran ini lewat satu proses su) ----------
-# ST|mode|ingame(0/1)|thermal-mati(0/1)|paket game|CPU MHz tertinggi|GPU MHz|suhu C (terpanas)|baterai %|mengisi(0/1)
 statline(){
   _m=$(curmode); [ -n "$_m" ] || _m=balance
   _i=0; _p=; if [ -f $DIR/ingame ]; then _i=1; read -r _p 2>/dev/null < $DIR/ingame; fi
@@ -2856,12 +2801,11 @@ statline(){
   _c=0; for _f in $CPU/policy*/scaling_cur_freq; do read -r _v 2>/dev/null < $_f || continue; case $_v in ''|*[!0-9]*) continue;; esac; [ "$_v" -gt "$_c" ] && _c=$_v; done
   _gl=$(gpu_live); _g=${_gl%%|*}; case $_g in ''|*[!0-9]*) _g=0;; esac
   _x=0; for _z in /sys/class/thermal/thermal_zone*/temp; do read -r _v 2>/dev/null < $_z || continue; case $_v in ''|*[!0-9]*) continue;; esac; [ "$_v" -gt 1000 ] && _v=$((_v/1000)); [ "$_v" -lt 120 ] && [ "$_v" -gt "$_x" ] && _x=$_v; done
-  read -r _b 2>/dev/null < $BAT/capacity; plugged && _ch=1 || _ch=0
+  if [ -z "$_bz" ] || [ $(( ${_hn:-0} % 5 )) = 0 ]; then _bz=$(batlvl); fi; _b=$_bz; plugged && _ch=1 || _ch=0
   _rs=1; cfgv F_fpsrec; [ "$CV" = off ] && _rs=0; [ "$_rs" = 1 ] && [ -f $DIR/rec_on ] && _rs=2
   _rf=0; _rt=0; [ "$_rs" = 2 ] && { read -r _rf < $DIR/rec_fps; read -r _rt < $DIR/rec_on; }
   echo "ST|$_m|$_i|$_t|$_p|$((_c/1000))|$((_g/1000000))|$_x|${_b:-0}|$_ch|$_rs|${_rf:-0}|${_rt:-0}|$([ -f $DIR/pguard ] && echo 1 || echo 0)"
 }
-# gw_heal: pemantau game (game_wd) mati mendadak -> hidupkan lagi bila masih ada fitur otomatis yang menyala (dicek tiap ~10 dtk dari statloop)
 gw_heal(){ [ -f $DIR/game.pid ] && kill -0 $(cat $DIR/game.pid) 2>/dev/null && return 0; [ -f $DIR/skip ] && return 0; glog "pemantau mati -> dihidupkan lagi"; game_sync; }
 statloop(){ _hn=0; while :; do statline; _hn=$((_hn+1)); [ $((_hn % 5)) = 0 ] && gw_heal >/dev/null 2>&1; sleep 2; done; }
 app_perm(){ # beri izin notifikasi + latar ke aplikasi Comatoze tanpa dialog (root)
@@ -2873,19 +2817,14 @@ app_perm(){ # beri izin notifikasi + latar ke aplikasi Comatoze tanpa dialog (ro
   am set-bg-restriction-level --user 0 com.comatoze unrestricted >/dev/null 2>&1   # Android 14+: baterai "Tanpa batasan"
   cmd appops set com.comatoze RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1
   am start-foreground-service -n com.comatoze/.StatusService >/dev/null 2>&1; }   # notifikasi status hidup sejak boot (tanpa buka app)
-# ram_keep: paket yang TIDAK boleh dimatikan pembersih RAM (Comatoze, app di depan/game, keyboard aktif, launcher) supaya UI tidak patah/hilang.
 ram_keep(){ _kp="com.comatoze $(game_fg)"
   _ime=$(sget secure default_input_method 2>/dev/null); case $_ime in null|'') ;; *) _kp="$_kp ${_ime%%/*}";; esac
   _hl=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | tail -n 1); case $_hl in */*) _kp="$_kp ${_hl%%/*}";; esac
   echo $_kp; }
-# ram_compact: padatkan memori proses yang MASIH hidup (anon -> zram) lewat `cmd activity compact full`, tanpa mematikannya; hasilnya MemAvailable naik besar.
-# Proses di ram_keep (app depan/game, keyboard, launcher) dilewati supaya tidak tersendat. Perintah yang tidak ada di versi Android ini diabaikan.
-ram_compact(){ _keep=" $(ram_keep) "
-  for _n in $(ps -A -o NAME 2>/dev/null | grep '\.' | sort -u | head -n 90); do _b=${_n%%:*}; case "$_keep" in *" $_b "*) continue;; esac
-    cmd activity compact full "$_n" 0 >/dev/null 2>&1 || am compact full "$_n" 0 >/dev/null 2>&1; done; }
-# ram_purge full|light: full = SANGAT AGRESIF: hentikan semua app pihak ketiga yang berjalan (selain ram_keep) dua putaran (yang hidup lagi dari alarm/service ikut kena),
-# bunuh proses cache, pangkas cache, padatkan proses sisa, lalu buang page cache/slab & padatkan memori kernel dua kali; light = hanya proses cache + cache kernel.
-# Urutan sengaja: matikan proses dulu, baru pangkas/padatkan, flush, buang cache (supaya blok kontigu besar tersedia lagi).
+ram_compact(){ _keep=" $(ram_keep) "; _ua=" $(pm list packages -3 2>/dev/null | sed 's/^package://' | tr '\n' ' ') "
+  for _g in $(cat $DIR/games.txt 2>/dev/null); do pidof $_g >/dev/null 2>&1 && return 0; done
+  for _n in $(ps -A -o NAME 2>/dev/null | grep '\.' | sort -u | head -n 60); do [ "${_cn:-0}" -ge 15 ] && break; _b=${_n%%:*}; case "$_keep" in *" $_b "*) continue;; esac; case "$_ua" in *" $_b "*) ;; *) continue;; esac
+    _cn=$((${_cn:-0}+1)); cmd activity compact some "$_n" 0 >/dev/null 2>&1 || am compact some "$_n" 0 >/dev/null 2>&1; sleep 0.4; done; }
 ram_purge(){
   _keep=" $(ram_keep) "
   if [ "$1" = full ]; then
@@ -2896,24 +2835,116 @@ ram_purge(){
   fi
   am kill-all >/dev/null 2>&1; cmd activity kill-all >/dev/null 2>&1
   if [ "$1" = full ]; then pm trim-caches 999G >/dev/null 2>&1; ram_compact; fi
-  sync; w 3 /proc/sys/vm/drop_caches; w 1 /proc/sys/vm/compact_memory
-  [ "$1" = full ] && sleep 1
-  w 3 /proc/sys/vm/drop_caches
-  [ -w /proc/sys/vm/compact_memory ] && w 1 /proc/sys/vm/compact_memory
+  [ "$1" = full ] && sync
+  w 1 /proc/sys/vm/drop_caches
 }
+NB=$DIR/netboost
+nb_wr(){ [ -w "$1" ] || return 0; if ! grep -q "^$1|" $NB.nodes 2>/dev/null; then o=$(cat "$1" 2>/dev/null); [ -n "$o" ] || return 0; echo "$2" > "$1" 2>/dev/null || return 0; echo "$1|$o|$(cat "$1" 2>/dev/null)" >> $NB.nodes; else echo "$2" > "$1" 2>/dev/null; fi; NBN=$((NBN+1)); }
+nb_on(){ mkdir -p $DIR; NBN=0; N=/proc/sys/net; C=$N/core; I=$N/ipv4
+  nb_wr $C/rmem_max 16777216; nb_wr $C/wmem_max 16777216; nb_wr $C/rmem_default 524288; nb_wr $C/wmem_default 524288; nb_wr $C/optmem_max 262144
+  nb_wr $I/tcp_rmem "4096 262144 16777216"; nb_wr $I/tcp_wmem "4096 262144 16777216"
+  nb_wr $C/netdev_max_backlog 10000; nb_wr $C/somaxconn 4096; nb_wr $I/tcp_max_syn_backlog 4096; nb_wr $C/netdev_budget 600; nb_wr $C/netdev_budget_usecs 8000
+  case " $(rd $I/tcp_available_congestion_control) " in *" bbr "*) nb_wr $C/default_qdisc fq; nb_wr $I/tcp_congestion_control bbr;; *" westwood "*) nb_wr $I/tcp_congestion_control westwood;; esac
+  nb_wr $I/tcp_sack 1; nb_wr $I/tcp_dsack 1; nb_wr $I/tcp_window_scaling 1; nb_wr $I/tcp_early_retrans 3; nb_wr $I/tcp_recovery 1
+  nb_wr $I/tcp_fastopen 3; nb_wr $I/tcp_slow_start_after_idle 0; nb_wr $I/tcp_no_metrics_save 1; nb_wr $I/tcp_mtu_probing 1; nb_wr $I/tcp_tw_reuse 1; nb_wr $I/tcp_fin_timeout 15
+  nb_wr $I/tcp_autocorking 0; nb_wr $I/tcp_notsent_lowat 131072; nb_wr $I/tcp_thin_linear_timeouts 1; nb_wr $I/tcp_retries2 8
+  for _d in /sys/class/net/wlan0 /sys/class/net/ccmni* /sys/class/net/rmnet_data*; do [ -w $_d/tx_queue_len ] && nb_wr $_d/tx_queue_len 2000; done
+  echo "OK|boost jaringan aktif: $NBN parameter, TCP=$(rd $I/tcp_congestion_control)"; }
+nb_off(){ if [ -f $NB.nodes ]; then
+    while IFS='|' read -r p v s; do [ -n "$v" ] && [ -w "$p" ] || continue; [ -z "$s" ] || [ "$(cat "$p" 2>/dev/null)" = "$s" ] && echo "$v" > "$p" 2>/dev/null; done < $NB.nodes
+    rm -f $NB.nodes; fi
+  echo "OK|boost jaringan dimatikan"; }
+ramc(){ (
+  PROC=/proc; RD=/data/adb/ramcleaner; mkdir -p $RD 2>/dev/null; [ -w $RD ] || RD=/data/local/tmp/ramcleaner; mkdir -p $RD 2>/dev/null
+  WL=$RD/whitelist.txt; T=$DIR/ramc.$$; touch $WL 2>/dev/null
+  CORE='^(android|system|com\.android\.(systemui|phone|settings|server\.telecom|bluetooth|nfc|shell|permissioncontroller|packageinstaller|providers\..*|inputmethod\..*|networkstack.*|wifi.*|se|ons)|com\.google\.android\.(gms|gsf|inputmethod\..*|ims|packageinstaller|permissioncontroller)|com\.(qualcomm|qti|mediatek|mt)\..*|vendor\..*|me\.weishu\.kernelsu|com\.rifsxd\.ksunext|com\.topjohnwu\.magisk|com\.dergoogler\.mmrl.*|io\.github\.hyperion.*|com\.comatoze)$'
+  VEND='^com\.(oppo|vivo|miui|infinix|transsion|tecno|itel|realme)\..*$'
+  snap(){ A=0; F=0; SF=0; ST=0
+    while read -r k v u; do case "$k" in MemAvailable:) A=$((v/1024));; MemFree:) F=$((v/1024));; SwapFree:) SF=$((v/1024));; SwapTotal:) ST=$((v/1024));; esac; done < $PROC/meminfo
+    P=$(ps -A 2>/dev/null | wc -l); }
+  snap; bA=$A; bF=$F; bP=$P; bSU=$((ST-SF))
+  echo "== RAM Cleaner =="; echo "Sebelum : tersedia ${bA} MB | bebas ${bF} MB | swap ${bSU} MB | proses ${bP}"
+  INGAME=0; [ -f $DIR/ingame ] && INGAME=1
+  LAUNCHER=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | tail -n 1 | sed 's#/.*##')
+  IME=$(settings get secure default_input_method 2>/dev/null | sed 's#/.*##')
+  SMSAPP=$(settings get secure sms_default_application 2>/dev/null | sed 's#/.*##')
+  DIALER=$(cmd telecom get-default-dialer 2>/dev/null | head -n 1 | sed 's#/.*##')
+  TOPAPP=$(dumpsys activity activities 2>/dev/null | grep -m1 -E 'topResumedActivity|mResumedActivity' | sed -n 's#.* \([A-Za-z0-9_.]*\)/.*#\1#p')
+  GAMEP=$(cat $DIR/ingame 2>/dev/null)
+  pm list packages 2>/dev/null | sed 's/^package://' > $T.pk; : > $T.done
+  protected(){ case "$1" in ''|\[*|*/*) return 0;; esac
+    echo "$1" | grep -Eq "$CORE" && return 0
+    for x in "$LAUNCHER" "$IME" "$TOPAPP" "$DIALER" "$SMSAPP" "$GAMEP"; do [ -n "$x" ] && [ "$1" = "$x" ] && return 0; done
+    [ -r "$WL" ] && grep -Fqx "$1" "$WL" 2>/dev/null; }
+  vendor(){ echo "$1" | grep -Eq "$VEND"; }
+  m=0; pass=1
+  while [ $pass -le 3 ]; do
+    ps -A -o NAME 2>/dev/null | sed 's/:.*//' | sed 's/^ *//' | sort -u > $T.ps
+    i=0
+    while read -r name; do
+      grep -Fqx "$name" $T.pk || continue
+      protected "$name" && continue
+      vendor "$name" && continue
+      echo "$name" >> $T.done
+      am force-stop "$name" >/dev/null 2>&1 &
+      i=$((i+1)); [ $i -ge 8 ] && { wait; i=0; }
+    done < $T.ps
+    wait
+    [ "$INGAME" = 1 ] || am kill-all >/dev/null 2>&1
+    for pd in $PROC/[0-9]*; do
+      pid=${pd##*/}; adj=$(cat $pd/oom_score_adj 2>/dev/null)
+      case "$adj" in ''|*[!0-9]*) continue;; esac
+      [ "$adj" -lt 1 ] && continue
+      name=$(tr -d '\0' < $pd/cmdline 2>/dev/null | cut -d: -f1)
+      grep -Fqx "$name" $T.pk || continue
+      protected "$name" && continue
+      vendor "$name" && [ "$adj" -lt 800 ] && continue
+      kill -9 "$pid" 2>/dev/null && m=$((m+1))
+    done
+    pass=$((pass+1)); sleep 1
+  done
+  n=$(sort -u $T.done | wc -l); rm -f $T.ps $T.done
+  echo "Dibunuh : $n paket di-force-stop, $m proses lagi dibunuh langsung (3 putaran)"
+  trap 'cmd activity memory-factor reset >/dev/null 2>&1' EXIT
+  cmd activity memory-factor set CRITICAL >/dev/null 2>&1; sleep 3; cmd activity memory-factor reset >/dev/null 2>&1
+  pm trim-caches 999G >/dev/null 2>&1
+  r=0
+  for pd in $PROC/[0-9]*; do
+    [ -w $pd/reclaim ] || continue
+    name=$(tr -d '\0' < $pd/cmdline 2>/dev/null | cut -d: -f1)
+    grep -Fqx "$name" $T.pk || continue
+    protected "$name" && continue
+    { echo all > $pd/reclaim; } 2>/dev/null && r=$((r+1))
+  done
+  [ $r -gt 0 ] && echo "Reclaim : $r proses dipadatkan ke zram"
+  sync
+  if [ "$INGAME" = 1 ]; then
+    { echo 1 > $PROC/sys/vm/drop_caches; } 2>/dev/null
+    echo "Kernel  : sedang di game -> compaction & reset ZRAM dilewati"
+  else
+    { echo 3 > $PROC/sys/vm/drop_caches; } 2>/dev/null
+    { echo 1 > $PROC/sys/vm/compact_memory; } 2>/dev/null
+    if grep -q zram $PROC/swaps 2>/dev/null; then
+      snap; need=$(( (ST-SF) * 13 / 10 + 300 ))
+      if [ "$A" -ge "$need" ]; then
+        for dev in $(awk '/zram/ {print $1}' $PROC/swaps 2>/dev/null); do swapoff "$dev" >/dev/null 2>&1 && swapon "$dev" >/dev/null 2>&1; done
+        echo "ZRAM    : dikosongkan (swapoff+swapon)"
+      else echo "ZRAM    : dilewati, RAM tersedia ${A} MB < ${need} MB"; fi
+    fi
+  fi
+  rm -f $T.pk; sleep 2; snap
+  echo "Sesudah : tersedia ${A} MB | bebas ${F} MB | swap $((ST-SF)) MB | proses ${P}"
+  echo "Hasil   : tersedia $((A-bA)) MB, bebas $((F-bF)) MB, proses $((bP-P))"
+  echo "Whitelist: $WL" ); }
 qact(){ case $1 in
-  clean) _b=$(meminfo_kb MemAvailable); ram_purge full; sleep 2; _a=$(meminfo_kb MemAvailable); _f=$(( (_a-_b)/1024 )); [ "$_f" -lt 0 ] && _f=0
+  clean) _b=$(meminfo_kb MemAvailable); ramc >/dev/null 2>&1; sleep 2; _a=$(meminfo_kb MemAvailable); _f=$(( (_a-_b)/1024 )); [ "$_f" -lt 0 ] && _f=0
     echo "OK|RAM dibersihkan (+${_f} MB)";;
-  trim) pm trim-caches 999G >/dev/null 2>&1; sync; w 3 /proc/sys/vm/drop_caches; w 1 /proc/sys/vm/compact_memory; cmd package bg-dexopt-job >/dev/null 2>&1 & echo "OK|cache dipangkas";;
-  killbg) ram_purge full; echo "OK|aplikasi latar dihentikan";;
+  trim) pm trim-caches 999G >/dev/null 2>&1; sync; w 1 /proc/sys/vm/drop_caches; cmd package bg-dexopt-job >/dev/null 2>&1 & echo "OK|cache dipangkas";;
+  killbg) ramc >/dev/null 2>&1; echo "OK|aplikasi latar dihentikan";;
   *) echo "ERR|aksi tidak dikenal";;
 esac; }
-# ---------- PEREKAM FPS per game ----------
-# Selama game di Daftar Game ada di layar: tiap 1 dtk baca timestamp frame layar game dari SurfaceFlinger
-# (dumpsys SurfaceFlinger --latency <layer>) + suhu baterai -> $DIR/rec/<paket>/<epoch>.csv; saat keluar game dihitung ringkasan (.meta).
-# Kolom csv: detik,fps*10,suhu*10,Hz,jumlah_frame,5 frame terlama (0.1ms) dipisah '/'. Sesi <20 dtk data valid dibuang. Maks 30 rekaman/app.
 REC=$DIR/rec
-rec_want(){ cfgv F_fpsrec; [ "$CV" != off ]; }
+rec_want(){ _rg=; read -r _rg < $DIR/ingame 2>/dev/null; case "$(getcfg GPR_$_rg)" in off) return 1;; on) return 0;; esac; cfgv F_fpsrec; [ "$CV" != off ]; }
 rec_kick(){ [ -f $DIR/ingame ] || return 0; _kp=; read -r _kp < $DIR/ingame; [ -n "$_kp" ] && bgx rec_run "$_kp"; return 0; }
 rec_up(){ read -r _u _ < /proc/uptime; RU=${_u%.*}${_u#*.}; }
 rec_layer(){ _all=$(dumpsys SurfaceFlinger --list 2>/dev/null | grep -F "$1" | grep -v '^Background for\|^Bounds for')
@@ -2994,9 +3025,6 @@ rec(){ case $1 in
       rm -rf $REC/$2; echo "OK|semua rekaman dihapus";;
   *) echo "ERR|perintah rec tidak dikenal";;
 esac; }
-# ---------- UNREAL ENGINE: kualitas grafis game UE lewat Engine.ini (sg.* scalability) ----------
-# Level 0-4 (Terendah, Rendah, Sedang, Tinggi, Ultra). Engine.ini game dicadangkan dulu ($f.comatoze.bak), blok kita diberi penanda & dibuang/dipulihkan saat "off".
-# Dibaca lewat /data/media/0 (root) supaya tidak terhalang FUSE Android/data. TIDAK semua game UE mengikuti sg.* (sebagian memakai pengaturan sendiri).
 UEB=/data/media/0/Android/data
 ue_cfgdir(){ [ -d $UEB/$1 ] || return 1
   _d=$(find $UEB/$1 -maxdepth 8 -type d -path '*Saved/Config/Android' 2>/dev/null | head -n 1)
@@ -3017,15 +3045,22 @@ ue_apply(){ # pkg level
   mkdir -p "$_cd" 2>/dev/null; _f="$_cd/Engine.ini"
   _own=$(stat -c %u:%g "$(dirname "$_cd")" 2>/dev/null)
   if [ ! -f "$_f.comatoze.bak" ] && [ ! -f "$_f.comatoze.new" ]; then if [ -f "$_f" ]; then cp -p "$_f" "$_f.comatoze.bak"; else : > "$_f.comatoze.new"; fi; fi
-  case $2 in 0) _n=0; _sp=75;; 1) _n=1; _sp=85;; 2) _n=2; _sp=100;; 3) _n=3; _sp=100;; 4) _n=3; _sp=100;; esac
+  case $2 in 0) _n=0; _sp=60;; 1) _n=1; _sp=75;; 2) _n=2; _sp=90;; 3) _n=3; _sp=100;; 4) _n=3; _sp=100;; esac
   [ -f "$_f" ] && chmod 644 "$_f" 2>/dev/null
-  # buang blok lama kita (jika ada) lalu tulis blok baru
   [ -f "$_f" ] && sed -i '/^; COMATOZE-UE BEGIN/,/^; COMATOZE-UE END/d' "$_f" 2>/dev/null
   { echo; echo "; COMATOZE-UE BEGIN"; echo "[SystemSettings]"
     for _g in ViewDistance AntiAliasing Shadow PostProcess Texture Effects Foliage Shading; do echo "sg.${_g}Quality=$_n"; done
     echo "r.ScreenPercentage=$_sp"
+    [ "$2" -le 2 ] && { echo "r.MotionBlurQuality=0"; echo "r.DepthOfFieldQuality=0"; echo "r.BloomQuality=0"; echo "r.RefractionQuality=0"; }
+    [ "$2" -ge 3 ] && { echo "r.MotionBlurQuality=4"; echo "r.DepthOfFieldQuality=4"; }
     [ "$2" = 4 ] && { echo "r.MaxAnisotropy=16"; echo "r.ViewDistanceScale=1.5"; }
     [ "$2" = 0 ] && { echo "r.ViewDistanceScale=0.6"; echo "r.Shadow.MaxResolution=512"; }
+    echo "r.OneFrameThreadLag=1"; echo "r.RHICmdBypass=0"; echo "r.Streaming.UseFixedPoolSize=0"
+    [ "$2" -le 2 ] && { echo "r.SSR.Quality=0"; echo "r.LightShaftQuality=0"; echo "r.AmbientOcclusionLevels=0"; echo "r.Mobile.AmbientOcclusion=0"; echo "r.TranslucencyVolumeBlur=0"; echo "r.ParticleLODBias=1"; echo "r.SkeletalMeshLODBias=1"; echo "grass.DensityScale=0.6"; echo "foliage.DensityScale=0.6"; echo "r.Shadow.RadiusThreshold=0.06"; }
+    [ "$2" -le 1 ] && { echo "r.DetailMode=0"; echo "r.Shadow.CSM.MaxCascades=1"; echo "r.EmitterSpawnRateScale=0.5"; echo "r.MaxAnisotropy=2"; }
+    [ "$2" = 2 ] && { echo "r.DetailMode=1"; echo "r.Shadow.CSM.MaxCascades=2"; echo "r.MaxAnisotropy=4"; }
+    [ "$2" = 3 ] && { echo "r.DetailMode=2"; echo "r.MaxAnisotropy=8"; echo "r.Streaming.MipBias=0"; }
+    [ "$2" = 4 ] && { echo "r.DetailMode=2"; echo "r.Streaming.MipBias=0"; echo "r.SSR.Quality=3"; echo "r.AmbientOcclusionLevels=2"; }
     echo "; COMATOZE-UE END"; } >> "$_f"
   [ -n "$_own" ] && chown $_own "$_cd" "$_f" 2>/dev/null; chmod 444 "$_f" 2>/dev/null; restorecon "$_f" >/dev/null 2>&1
   setcfg "UE_$1" "$2"; am force-stop $1 >/dev/null 2>&1; echo "OK|grafis UE level $2 diterapkan - buka ulang game"; }
@@ -3044,24 +3079,24 @@ ue(){ case $1 in
   compile) case $2 in *[!A-Za-z0-9._]*|'') echo "ERR|paket tidak valid";; *) bgx ue_compile "$2"; echo "OK|rekompilasi berjalan di latar (beberapa menit)";; esac;;
   *) echo "ERR|perintah ue tidak dikenal";;
 esac; }
-# ---------- IDLE RAM saat TIDAK ada game aktif, bila RAM bebas < batas -> padatkan memori + buang cache bersih ----------
-# Config: IDLE_RAM on|off, IDLE_MIN (MB, 128-8192, bawaan 2048), IDLE_INT (menit, 1-120, bawaan 5)
-# Pemantau tekanan cepat (alasan "sampo"): tiap 2 detik cek MemAvailable; bila di bawah ambang (default 35% dari total, min IDLE_MIN)
-# langsung bersihkan (light dulu, full kalau masih kurang). Tidak menunggu interval 1-120 menit supaya RAM tidak pernah numpuk.
 IDF=$DIR/idleram_fast
 idleram_fast(){ echo $$ > $IDF.pid
   while :; do
     [ "$(getcfg IDLE_RAM)" = on ] || break
     [ -f $DIR/ingame ] && { sleep 4; continue; }
+    _gr=0; for _g in $(cat $DIR/games.txt 2>/dev/null); do pidof $_g >/dev/null 2>&1 && { _gr=1; break; }; done   # game masih hidup (mis. baru dibuka/di latar): jangan bersihkan
+    [ $_gr = 1 ] && { sleep 5; continue; }
+    read -r _up _ < /proc/uptime; _up=${_up%.*}; [ $((_up-${_lastp:-0})) -lt 300 ] && { sleep 5; continue; }   # jeda minimal 5 menit antar pembersihan (dulu 90 dtk: bersih terus-menerus = freeze & app tertutup sendiri)
     _m=$(getcfg IDLE_MIN); case $_m in ""|*[!0-9]*) _m=2048;; esac
-    _t=$(meminfo_kb MemTotal); _t=${_t:-0}; _thr=$((_t*35/100/1024)); [ "$_thr" -lt "$_m" ] && _thr=$_m   # ambang 35% dari total, minimal IDLE_MIN
+    _t=$(meminfo_kb MemTotal); _t=${_t:-0}; _thr=$((_t*20/100/1024)); [ "$_thr" -lt "$_m" ] && _thr=$_m   # ambang 20% dari total, minimal IDLE_MIN
     _fa=$(meminfo_kb MemAvailable); _fa=$((_fa/1024))
     if [ "$_fa" -lt "$_thr" ]; then
       ram_purge light; _fb=$(meminfo_kb MemAvailable); _fb=$((_fb/1024))
-      if [ "$_fb" -lt "$_thr" ]; then ram_purge full; _fb=$(meminfo_kb MemAvailable); _fb=$((_fb/1024)); fi
+      if [ "$_fb" -lt $((_thr/2)) ]; then ram_purge full; _fb=$(meminfo_kb MemAvailable); _fb=$((_fb/1024)); fi
+      read -r _lastp _ < /proc/uptime; _lastp=${_lastp%.*}
       echo "$(date +%H:%M:%S) [fast] ${_fa}MB < ${_thr}MB -> ${_fb}MB" > $DIR/idleram.last
     fi
-    sleep 2
+    sleep 4
   done
   rm -f $IDF.pid; }
 idleram_run(){ echo $$ > $DIR/idleram.pid
@@ -3090,7 +3125,7 @@ esac; }
 status(){
   SC=1
   echo "MODE|$(getcfg MODE)"
-  echo "BAT|$(rd $BAT/capacity)|$(rd $BAT/status)|$(rd $BAT/current_now)|$(rd $BAT/temp)|$(rd $BAT/voltage_now)|$(chg_ready && grep -c . $DIR/chgn)|$(getcfg CUT)"
+  echo "BAT|$(batlvl)|$(rd $BAT/status)|$(rd $BAT/current_now)|$(rd $BAT/temp)|$(rd $BAT/voltage_now)|$(chg_ready && grep -c . $DIR/chgn)|$(getcfg CUT)"
   echo "CHGM|$(cut -d'|' -f1 $DIR/chgm 2>/dev/null | sed 's#.*/\([^/]*/[^/]*\)$#\1#' | tr '\n' ',')|$(cat $DIR/chgheld 2>/dev/null)|$(cat $DIR/chgfail 2>/dev/null)|$(cat $DIR/chgq 2>/dev/null | tr '|' ':')"
   echo "PROF|$([ -f $DIR/prof_on ] && echo on || echo off)"
   echo "FP|$(fstate framepace)|$([ -f $DIR/fp_on ] && echo 1 || echo 0)|$(cat $DIR/fp.res 2>/dev/null || echo 0\|0\|0\|0)|$(fp_support)"
@@ -3102,14 +3137,25 @@ status(){
   echo "RATES|$(rates)"
   echo "GPCFG|$(getcfg GP_MODE)|$(getcfg GP_HZ)"
   echo "GFX|$(getcfg GFX_SCALE)|$(getcfg GFX_DRV)|$(getcfg GFX_ANGLE)"
-  echo "COLOR|$(getcfg COL_SAT)|$(getcfg COL_R)|$(getcfg COL_G)|$(getcfg COL_B)"
+  echo "COLOR|$(getcfg COL_SAT)|$(getcfg COL_R)|$(getcfg COL_G)|$(getcfg COL_B)|$(getcfg COL_CON)|$(getcfg COL_BRI)|$(getcfg COL_WRM)"
   tex_status
   echo "ANGLE|x|$(angle_ok && echo yes || echo no)|$(cat $AAP 2>/dev/null | tr '\n' ';' | sed 's/;$//')"
   echo "DNS|$(getcfg DNS)|$(getcfg DNS_H)|$(sget global private_dns_mode)|$(sget global private_dns_specifier)"
-  gfxa=""; for p in $(cat $DIR/games.txt 2>/dev/null); do v=$(getcfg "GFXS_$p"); [ -n "$v" ] && gfxa="$gfxa,$p:$v"; done
-  echo "GFXA|${gfxa#,}"
-  gpa=""; for p in $(cat $DIR/games.txt 2>/dev/null); do a=$(getcfg "GPM_$p"); b=$(getcfg "GPH_$p"); [ -n "$a$b" ] && gpa="$gpa,$p~$a~$b"; done
-  echo "GPROF|${gpa#,}"
+  # satu kali baca config untuk semua game (dulu ~15 proses grep per game -> loading awal lama)
+  _gl=$(tr '\n' ' ' < $DIR/games.txt 2>/dev/null)
+  eval "$(awk -F= -v GL="$_gl" 'BEGIN{n=split(GL,g," ");split("GPT GPF GPC GPE GPD GPR GPN GPO GPK GPL GPB GPP GPQ GPW GPJ GPS GPY",K," ")}
+   NF>=2{v[$1]=$2}
+   END{a="";b="";c="";
+    for(i=1;i<=n;i++){p=g[i];
+     x=v["GFXS_" p]; if(x!="")a=a (a==""?"":",") p ":" x;
+     m=v["GPM_" p]; h=v["GPH_" p]; if(m h!="")b=b (b==""?"":",") p "~" m "~" h;
+     s="";e=1;for(j=1;j<=17;j++){y=v[K[j] "_" p];s=s (j>1?"~":"") y;if(y!="")e=0}
+     if(!e)c=c (c==""?"":",") p ":" s}
+    printf "gfxa=\"%s\"; gpa=\"%s\"; gpx_a=\"%s\"\n",a,b,c}' $CFG 2>/dev/null)"
+  echo "BSV|$(bs_get)"
+  echo "GFXA|$gfxa"
+  echo "GPROF|$gpa"
+  echo "GPX|$gpx_a"
   _a=0; [ -f $DIR/game.pid ] && kill -0 $(cat $DIR/game.pid) 2>/dev/null && _a=1
   echo "GWD|$_a|$([ -f $DIR/ingame ] && echo 1 || echo 0)|$(grep -c . $DIR/games.txt 2>/dev/null || echo 0)|$(tail -n 1 $DIR/game.log 2>/dev/null | tr -d '|')"
   echo "GAMES|$(cat $DIR/games.txt 2>/dev/null | tr '\n' ' ')"
@@ -3139,8 +3185,6 @@ status(){
     echo "GPUP|$(gp_freqs | tr '\n' ' ')"
   fi
   if [ -n "$GPU" ]; then
-    # cur_freq devfreq = previous_freq yang bisa basi (GPU idle/clock-gated, atau min/max baru diubah) dan bisa lebih rendah dari min_freq.
-    # min_freq/max_freq adalah batas efektif, jadi nilai "sekarang" dijepit ke rentang itu. Adreno (kgsl): pakai gpuclk (clock nyata) bila ada.
     gmn=$(rd $GPU/min_freq); gmx=$(rd $GPU/max_freq); gc=$(rd $GPU/cur_freq)
     if [ -r /sys/class/kgsl/kgsl-3d0/gpuclk ]; then k=$(rd /sys/class/kgsl/kgsl-3d0/gpuclk); case $k in ''|0|*[!0-9]*) ;; *) gc=$k;; esac; fi
     isnum(){ case $1 in ''|*[!0-9]*) return 1;; esac; }
@@ -3155,7 +3199,7 @@ status(){
 }
 
 boot(){
-  # Migrasi: fitur downscale game sudah dihapus. Bila dulu pernah diset, kembalikan resolusi game ke normal lalu bersihkan config.
+  rm -f $DIR/fl.ra $DIR/fl.cpu $DIR/fl.on
   g=$(getcfg GSCALE)
   if [ -n "$g" ]; then
     [ "$g" != 100 ] && for p in $(cat $DIR/games.txt 2>/dev/null); do cmd game reset $p >/dev/null 2>&1; done
@@ -3165,7 +3209,7 @@ boot(){
   [ "$(getcfg THERMAL)" = "off" ] && thermal off
   bgx thr_scan   # siapkan daftar node *throttling* di latar supaya klik Disable Thermal pertama sudah cepat
   [ "$(getcfg F_doze)" = off ] || doze_tune on >/dev/null 2>&1   # Doze Mode aktif secara bawaan: ikut konstanta yang dipercepat
-  for f in datasaver wifilatency touchboost lessdbg bkt smooth fpsgooff gmslimit aggrdoze f2fsgc; do v=$(getcfg F_$f); [ -n "$v" ] && feat $f $v; done
+  for f in datasaver lessdbg bkt smooth fpsgooff gmslimit aggrdoze f2fsgc; do v=$(getcfg F_$f); [ -n "$v" ] && feat $f $v; done
   [ -f $DIR/guard.pid ] && kill $(cat $DIR/guard.pid) 2>/dev/null
   [ -f $RHZW.pid ] && kill $(cat $RHZW.pid) 2>/dev/null
   [ -f $CPUW.pid ] && kill $(cat $CPUW.pid) 2>/dev/null
@@ -3181,11 +3225,9 @@ boot(){
   color_boot
   dk=$(getcfg DNS); [ -n "$dk" ] && dns_set "$dk" "$(getcfg DNS_H)" >/dev/null
   ( sleep 20; app_perm ) >/dev/null 2>&1 &   # izin latar selalu dipasang ulang tiap boot
-  # Migrasi: fitur overlay sudah dihapus. Bersihkan sisa config lama.
   grep -v -e "^OV_" -e "^REC_" $CFG > $CFG.t 2>/dev/null && mv $CFG.t $CFG
   rm -f $DIR/ovdiag.txt $DIR/recstop
   [ "$(getcfg IDLE_RAM)" = on ] && { bg idleram_run; bg idleram_fast; }
-  # Migrasi: fitur overlay FPS (aplikasi UltraFPS) sudah dihapus. Bersihkan sisa lama bila ada.
   [ -f $DIR/fps.pid ] && kill $(cat $DIR/fps.pid) 2>/dev/null; rm -f $DIR/fps.pid $DIR/layers
   [ -d /data/data/com.ultrapower.fps ] && pm uninstall com.ultrapower.fps >/dev/null 2>&1
   grep -v "^F_fpsoverlay=" $CFG > $CFG.t 2>/dev/null && mv $CFG.t $CFG
@@ -3199,15 +3241,18 @@ boot(){
   fi
 }
 
-# perintah apa pun selain status: buang cache pendek supaya hasilnya langsung terbaca. Pengecualian (tidak mengubah DNS/zen_mode/DPI yang
-# dibaca status lewat cache itu): mode, thermal, dan feat selain dnd/hzlock120 -> status sesudah klik tidak perlu memanggil `settings`/`wm` (Java, lambat) lagi.
 case "$1" in
   status|mode|thermal) ;;
   feat) { [ "$2" = dnd ] || [ "$2" = hzlock120 ]; } && rm -f $DIR/c.t.* 2>/dev/null;;
   *) rm -f $DIR/c.t.* 2>/dev/null;;
 esac
 case "$1" in
-  mode) set_mode $2; [ -f $DIR/fp_on ] && fp_on; game_sync;;
+  mode) set_mode $2; [ -f $DIR/fp_on ] && fp_on; game_sync; mode_report $2; bgx mode_reassert $2;;
+  tune_info) tune_info;;
+  tune_get) tune_get "$2";;
+  gp_tune) gp_tune "$2" "$3" "$4";;
+  bsaver) bs_set $2; echo "OK|BSV|$(bs_get)";;
+  mode_reassert) sleep 4; [ "$(cat $DIR/emode 2>/dev/null)" = "$2" ] && [ ! -f $DIR/prof_on ] && { cpu_mode $2; gpu_mode $2; batsaver $2; };;
   thermal) thermal $2;;
   thermal_check) for a in $(thermal_svcs); do echo "$a $(getprop init.svc.$a)"; done;;
   feat) feat $2 $3;;
@@ -3227,15 +3272,16 @@ case "$1" in
   gfx_scale_reset) gfx_scale_reset $2;;
   gfx_driver) gfx_driver $2; ui_restart;;
   gfx_angle) gfx_angle $2; ui_restart;;
-  tex) tex $2 $3 $4 $5;;
+  tex) case $2 in diag) tex_diag;; *) tex $2 $3 $4 $5;; esac;;
   texcur) tex cur $2;;
   angle_app) angle_app $2 $3; ui_restart;;
   idleram) idleram $2 $3 $4;;
   idleram_run) idleram_run;;
+  idleram_fast) idleram_fast;;
   uirst) case $2 in on|off) setcfg UI_RST $2; echo "OK|restart UI $2";; now) rm -f $DIR/uirst; setcfg UI_RST on; ui_restart; echo "OK|UI dimuat ulang";; *) echo "UIRST|$(getcfg UI_RST)";; esac;;
   cache) cache_clean;;
   trim) trim_run;;
-  color) case $2 in set) color_set $3 $4 $5 $6;; reset) color_reset;; *) echo "ERR|perintah color tidak dikenal";; esac;;
+  color) case $2 in set) color_set $3 $4 $5 $6 $7 $8 $9;; reset) color_reset;; *) echo "ERR|perintah color tidak dikenal";; esac;;
   gp_cfg) setcfg GP_$(echo $2 | tr a-z A-Z) $3;;
   gp_game) gp_game $2 $3 $4;;
   gdiag) gdiag;;
@@ -3246,8 +3292,12 @@ case "$1" in
   chg_wd) chg_wd;;
   chgreset) chg_reset;;
   game_wd) game_wd;;
+  game_wd_sup) game_wd_sup;;
   probe) probe;;
   qact) qact $2;;
+  gp_opt) gp_opt "$2" "$3" "$4";;
+  fastpre) fastpre "$2";;
+  ramc) ramc;;
   appperm) app_perm;;
   dexopt) case $2 in start) dexopt_start $3;; stop) dexopt_stop;; *) echo "ERR|perintah dexopt tidak dikenal";; esac;;
   dexopt_run) dexopt_run $2;;

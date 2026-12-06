@@ -6,8 +6,8 @@ android {
         applicationId 'com.comatoze'
         minSdk 26
         targetSdk 33
-        versionCode 178
-        versionName '2.97.8'
+        versionCode 255
+        versionName '2.100.55'
     }
     buildTypes {
         release { minifyEnabled false; signingConfig signingConfigs.debug }

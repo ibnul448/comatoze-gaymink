@@ -1,11 +1,14 @@
 package com.comatoze;
 
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.IntentFilter;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
@@ -17,9 +20,11 @@ import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.Icon;
+import android.os.BatteryManager;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Spannable;
 import android.text.SpannableString;
 import android.text.style.ForegroundColorSpan;
@@ -39,6 +44,8 @@ public class StatusService extends Service {
     private volatile boolean running = false;
     private volatile Process proc;
     private String lastKey = "";
+    private volatile Notification lastNotif;
+    private long lastChk;
     private final Root.Shell shell = new Root.Shell();
     private volatile String[] lastArr;
     private volatile String pendingMode;
@@ -59,14 +66,71 @@ public class StatusService extends Service {
             ui.postDelayed(this, 1000);
         }
     };
+    private volatile long lastUpd;
+    /** Detak penjaga: bila aliran data macet >25 dtk, mulai ulang prosesnya; bila notifikasi hilang, pasang lagi. */
+    private final Runnable hb = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            long n = System.currentTimeMillis();
+            try {
+                if (lastUpd > 0 && n - lastUpd > 25000) { if (proc != null) proc.destroy(); lastUpd = n; }
+                Notification ln = lastNotif;
+                if (ln != null) {
+                    boolean there = false;
+                    for (android.service.notification.StatusBarNotification sbn :
+                            ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).getActiveNotifications())
+                        if (sbn.getId() == ID) { there = true; break; }
+                    if (!there) startForeground(ID, ln);
+                }
+            } catch (Throwable ignored) { }
+            ui.postDelayed(this, 20000);
+        }
+    };
     private volatile int pendingRec = -1;   // -1 tidak ada, 0/1 = status rekam yang diminta
 
     @Override public IBinder onBind(Intent i) { return null; }
 
+    private final BroadcastReceiver batRx = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            String[] cur = lastArr;
+            if (cur != null && running) render(cur.clone());   // persen baterai resmi berubah -> notifikasi ikut berubah
+        }
+    };
+
+    /** Persen baterai RESMI Android (sama dengan bilah status); -1 bila tidak terbaca. */
+    private int sysBat() {
+        try {
+            Intent b = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (b == null) return -1;
+            int l = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), s = b.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+            if (l < 0 || s <= 0) return -1;
+            return Math.round(l * 100f / s);
+        } catch (Throwable t) { return -1; }
+    }
+
+    /** Alarm penjaga: bila layanan dimatikan sistem/OEM, alarm ini menghidupkannya lagi dan memasang ulang notifikasi. */
+    private void arm(long ms) {
+        try {
+            AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            PendingIntent pi = PendingIntent.getForegroundService(this, 21,
+                    new Intent(this, StatusService.class).setAction("PING"),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + ms, pi);
+        } catch (Throwable ignored) { }
+    }
+
+    @Override public void onCreate() {
+        super.onCreate();
+        try { registerReceiver(batRx, new IntentFilter(Intent.ACTION_BATTERY_CHANGED)); } catch (Throwable ignored) { }
+    }
+
+    @Override public void onTaskRemoved(Intent rootIntent) { arm(3000); super.onTaskRemoved(rootIntent); }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String act = intent != null ? intent.getAction() : null;
-        boolean isAct = "MODE".equals(act) || "REC".equals(act);
+        boolean isAct = "MODE".equals(act) || "REC".equals(act) || "REPOST".equals(act) || "PING".equals(act);
+        arm(120000);
         if (!(isAct && running)) {   // ketukan tombol saat layanan sudah jalan: JANGAN pasang ulang notifikasi "Menghubungkan" (itu penyebab patah-patah)
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             NotificationChannel c = new NotificationChannel(CH, "Status Comatoze", NotificationManager.IMPORTANCE_LOW);
@@ -80,28 +144,43 @@ public class StatusService extends Service {
             cr.enableVibration(false);
             nm.createNotificationChannel(cr);
             try {
-                startForeground(ID, base("Comatoze", "Menghubungkan ke modul…").build());
-            } catch (Throwable t) { stopSelf(); return START_NOT_STICKY; }
+                // Bila layanan sudah jalan (aplikasi dibuka lagi), pakai notifikasi terakhir yang lengkap dengan tombol modenya,
+                // BUKAN "Menghubungkan" polos tanpa tombol (itu penyebab tombol ubah mode tiba-tiba hilang).
+                Notification n0 = (running && lastNotif != null) ? lastNotif : base("Comatoze", "Menghubungkan ke modul…").build();
+                startForeground(ID, n0);
+            } catch (Throwable t) { arm(15000); stopSelf(); return START_NOT_STICKY; }   // gagal naik ke foreground: coba lagi lewat alarm, jangan mati selamanya
         }
 
+        if ("REPOST".equals(act) || "PING".equals(act)) {   // notifikasi disapu pengguna / dihapus sistem: pasang lagi
+            lastKey = "";
+            String[] cur = lastArr;
+            if (cur != null) render(cur.clone());
+            if (running) return START_STICKY;
+        }
         if ("MODE".equals(act)) {
             final String m = intent.getStringExtra("m");
+            if ("thon".equals(m) || "thoff".equals(m)) {
+                shell.send(Root.BIN + " thermal " + ("thon".equals(m) ? "on" : "off") + " </dev/null >/dev/null 2>&1");
+                return START_STICKY;
+            }
             if (m != null && m.matches("perf|plite|balance|eco")) {
                 pendingMode = m;                                   // tampilkan mode baru SEKETIKA, tanpa menunggu skrip selesai
-                pendingUntil = System.currentTimeMillis() + 6000;
+                pendingUntil = System.currentTimeMillis() + 3000;
                 String[] cur = lastArr;
                 if (cur != null) { String[] c2 = cur.clone(); c2[1] = m; render(c2); }
                 shell.send(Root.BIN + " mode " + m + " </dev/null >/dev/null 2>&1");
             }
         } else if ("REC".equals(act)) {   // Berhenti: akhiri sesi rekam ini saja (disimpan); rekaman berikutnya mulai lagi saat game dibuka
             pendingRec = 1;
-            pendingUntil = System.currentTimeMillis() + 6000;
+            pendingUntil = System.currentTimeMillis() + 3000;
             String[] cur = lastArr;
             if (cur != null) { String[] c2 = cur.clone(); if (c2.length > 10) c2[10] = "1"; render(c2); }
             shell.send(Root.BIN + " rec stop </dev/null >/dev/null 2>&1");
         }
         if (!running) {
             running = true;
+            ui.removeCallbacks(hb);
+            ui.postDelayed(hb, 20000);
             new Thread(new Runnable() { @Override public void run() { loop(); } }).start();
         }
         return START_STICKY;
@@ -149,6 +228,7 @@ public class StatusService extends Service {
     private void update(String[] a) {
         if (a.length < 10) return;
         lastArr = a.clone();
+        lastUpd = System.currentTimeMillis();
         long now = System.currentTimeMillis();
         if (pendingMode != null) {
             if (a[1].equals(pendingMode) || now > pendingUntil) pendingMode = null;
@@ -170,6 +250,7 @@ public class StatusService extends Service {
         String pkg = a[4];
         int cpu = num(a, 5), gpu = num(a, 6), temp = num(a, 7), bat = num(a, 8);
         boolean chg = "1".equals(a[9]);
+        { int sb = sysBat(); if (sb >= 0) bat = sb; }
         int rs = a.length > 10 ? num(a, 10) : 1;   // 0 = perekam FPS dimatikan, 1 = siaga, 2 = sedang merekam
         int fps = a.length > 11 ? num(a, 11) : 0;
         long recStart = 0;
@@ -186,18 +267,37 @@ public class StatusService extends Service {
 
         boolean limited = a.length > 13 && "1".equals(a[13]);   // penjaga suhu sedang membatasi Performa
         String title = "Mode " + name + (limited ? " (dibatasi suhu)" : auto ? " (otomatis)" : "");
-        String text = "Thermal " + (thermalOff ? "dimatikan" : "normal") + "  \u00B7  " + temp + "\u00B0C  \u00B7  Baterai " + bat + "%" + (chg ? " (mengisi)" : "");
+        String text = chg
+                ? "\u26A1 Mengisi " + bat + "%  \u00B7  " + temp + "\u00B0C  \u00B7  Thermal " + (thermalOff ? "mati" : "normal")
+                : "Thermal " + (thermalOff ? "dimatikan" : "normal") + "  \u00B7  " + temp + "\u00B0C  \u00B7  Baterai " + bat + "%";
 
         String key = title + "|" + text + "|" + rs;
-        if (key.equals(lastKey)) return;
+        long nowMs = System.currentTimeMillis();
+        if (key.equals(lastKey)) {
+            // isi sama: tetap pastikan notifikasinya MASIH ADA (tiap ~6 dtk); bila hilang, pasang lagi
+            if (nowMs - lastChk < 6000) return;
+            lastChk = nowMs;
+            try {
+                boolean there = false;
+                for (android.service.notification.StatusBarNotification sbn :
+                        ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).getActiveNotifications())
+                    if (sbn.getId() == ID) { there = true; break; }
+                if (there) return;
+            } catch (Throwable ignored) { return; }
+        }
         lastKey = key;
+        lastChk = nowMs;
 
         Notification.Builder b = base(title, text);
+        if (chg) b.setProgress(100, Math.max(0, Math.min(100, bat)), false);   // bilah progres solid saat mengisi
         if (!"perf".equals(mode)) b.addAction(act("Performa", "perf", 1));
         if (!"balance".equals(mode)) b.addAction(act("Seimbang", "balance", 2));
         if (!"eco".equals(mode)) b.addAction(act("Eco", "eco", 3));
+        b.addAction(act(thermalOff ? "Thermal On" : "Thermal Off", thermalOff ? "thon" : "thoff", 4));
         try {
-            ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).notify(ID, b.build());
+            Notification nn = b.build();
+            lastNotif = nn;
+            ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).notify(ID, nn);
         } catch (Throwable ignored) { }
     }
 
@@ -264,7 +364,9 @@ public class StatusService extends Service {
                 .setShowWhen(false)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .setContentIntent(pi);
+                .setContentIntent(pi)
+                .setDeleteIntent(PendingIntent.getService(this, 9, new Intent(this, StatusService.class).setAction("REPOST"),
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
         return b;
     }
 
@@ -273,8 +375,11 @@ public class StatusService extends Service {
         running = false;
         shell.close();
         ui.removeCallbacks(blink);
+        ui.removeCallbacks(hb);
         try { ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).cancel(ID_REC); } catch (Throwable ignored) { }
         try { if (proc != null) proc.destroy(); } catch (Throwable ignored) { }
+        try { unregisterReceiver(batRx); } catch (Throwable ignored) { }
+        arm(5000);
         super.onDestroy();
     }
 }

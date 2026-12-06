@@ -1,5 +1,3 @@
-# Properti thermal yang ditimpa saat "Disable Thermal" aktif. Dibaca oleh post-fs-data.sh (boot, sebelum service jalan) dan th_off (runtime).
-# Satu baris satu properti: nama=nilai. Nilai ASLI dicatat dulu sehingga "thermal on" bisa mengembalikannya TANPA reboot.
 dalvik.vm.dexopt.thermal-cutoff=0
 ro.vendor.mtk_thermal_2_0=0
 ro.vendor.tran.hbm.thermal.temp.clr=0
